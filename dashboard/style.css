@@ -442,11 +442,11 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 32px;
-  margin-top: 64px;
+  margin-bottom: 24px;
+  margin-top: 48px;
   font-family: var(--font-display);
-  font-size: 16px;
-  font-weight: 800;
+  font-size: 15px;
+  font-weight: 700;
   color: var(--text-primary);
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -596,10 +596,10 @@ body {
 
 .card h3 {
   font-family: var(--font-display);
-  font-size: 18px;
-  font-weight: 800;
+  font-size: 16px;
+  font-weight: 700;
   color: var(--text-primary);
-  margin-bottom: 24px;
+  margin-bottom: 16px;
   word-break: break-word;
   letter-spacing: -0.3px;
 }
@@ -628,9 +628,9 @@ body {
 
 .value {
   font-family: var(--font-mono);
-  font-size: 16px;
+  font-size: 15px;
   color: var(--text-primary);
-  font-weight: 800;
+  font-weight: 500;
 }
 
 /* Status dot */
@@ -827,8 +827,8 @@ body {
 
 .ai-visibility-section h3 {
   font-family: var(--font-display);
-  font-size: 24px;
-  font-weight: 900;
+  font-size: 20px;
+  font-weight: 700;
   color: var(--text-primary);
   margin-bottom: 16px;
   letter-spacing: -0.3px;
@@ -1043,9 +1043,9 @@ body {
 .model-comparison h4 {
   font-family: var(--font-display);
   font-size: 16px;
-  font-weight: 800;
+  font-weight: 700;
   color: var(--text-primary);
-  margin-bottom: 24px;
+  margin-bottom: 20px;
   letter-spacing: -0.2px;
 }
 
@@ -1077,7 +1077,7 @@ body {
 }
 
 .model-name {
-  font-weight: 800;
+  font-weight: 600;
   color: var(--text-primary);
   margin-bottom: 16px;
   font-size: 15px;
@@ -1098,7 +1098,7 @@ body {
 }
 
 .stat-value {
-  font-weight: 800;
+  font-weight: 600;
   color: var(--accent);
   font-size: 14px;
 }
@@ -1138,8 +1138,8 @@ body {
 
 .ai-monitors-section h3 {
   font-family: var(--font-display);
-  font-size: 20px;
-  font-weight: 800;
+  font-size: 18px;
+  font-weight: 700;
   color: var(--text-primary);
   margin-bottom: 12px;
   letter-spacing: -0.3px;
@@ -1229,15 +1229,15 @@ body {
 }
 
 .empty-state-icon {
-  font-size: 64px;
-  margin-bottom: 20px;
+  font-size: 44px;
+  margin-bottom: 16px;
   opacity: 0.5;
   animation: fadeInUp 0.5s ease-out 0.2s backwards;
 }
 
 .empty-state-title {
   font-family: var(--font-display);
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 700;
   color: var(--text-primary);
   margin-bottom: 12px;
