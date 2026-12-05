@@ -1,4 +1,5 @@
 // server.js
+import "./utils/startupChecks.js"; // must stay first: exits if JWT_SECRET is missing, before monitoring starts
 import express from "express";
 import fs from "fs";
 import path from "path";
@@ -16,22 +17,26 @@ import { authenticateToken, generateToken } from "./utils/auth.js";
 import { checkBrandVisibility } from "./utils/aiVisibility.js";
 import cleanupOrphanedData from "./utils/orphanCleanup.js";
 import { sendAlertEmail } from "./utils/emailAlerts.js";
+import { escapeHtml, escapeRegex, parseAllowedOrigins } from "./utils/security.js";
+import { createRateLimiter } from "./utils/rateLimit.js";
+import { createMonitoringService } from "./services/monitoringService.js";
+import { registerMonitoringRoutes } from "./routes/monitoringRoutes.js";
+import { registerAdminRoutes } from "./routes/adminRoutes.js";
 import cron from "node-cron";
 
 import monitorModule, { addNewWebsite, removeWebsite } from "./monitor.js"; // importing monitor starts monitoring in that module
 import AIVisibilityLog from "./models/AIVisibilityLog.js";
 import AIVisibilityMonitor from "./models/AIVisibilityMonitor.js";
-import PDFDocument from "pdfkit";
 // Connect DB and validate
 await connectDB();
 validateEnvironment();
 
-// Verify API keys for AI visibility
+// Verify API keys for AI visibility (never log key material)
 const geminiKey = process.env.GEMINI_API_KEY;
 const openrouterKey = process.env.OPENROUTER_API_KEY;
 console.log("\n🔐 [STARTUP] API Key Check:");
-console.log(`   GEMINI_API_KEY: ${geminiKey ? "✅ Loaded (" + geminiKey.length + " chars)" : "❌ NOT SET"}`);
-console.log(`   OPENROUTER_API_KEY: ${openrouterKey ? "✅ Loaded (" + openrouterKey.length + " chars)" : "❌ NOT SET"}`);
+console.log(`   GEMINI_API_KEY: ${geminiKey ? "✅ configured" : "❌ NOT SET"}`);
+console.log(`   OPENROUTER_API_KEY: ${openrouterKey ? "✅ configured" : "❌ NOT SET"}`);
 if (!openrouterKey) {
   console.warn("⚠️  [STARTUP] OpenRouter API key not configured - Llama checks will fail");
 }
@@ -40,8 +45,22 @@ console.log();
 const app = express();
 const PORT = MONITORING_CONFIG.serverPort;
 
+// Render/Railway sit behind one proxy hop; needed so req.ip is the client IP for rate limiting
+app.set("trust proxy", 1);
+
 app.use(express.json());
-app.use(cors({ credentials: true, origin: true }));
+
+// CORS: the dashboard is same-origin and needs no CORS. Extra origins must be listed in ALLOWED_ORIGINS.
+const allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+app.use(cors({ origin: allowedOrigins.length > 0 ? allowedOrigins : false }));
+
+// Login is limited per IP+email (brute force on one account) and, more loosely, per IP (many accounts).
+// Render does not document its proxy hops; if req.ip ever resolves to a proxy address, the per-account
+// limit still holds and the per-IP cap is high enough not to lock everyone out.
+const normalizedEmail = req => (typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "");
+const loginAccountLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10, keyFn: req => `${req.ip}|${normalizedEmail(req)}`, message: "Too many login attempts. Try again in 15 minutes." });
+const loginIpLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 100, message: "Too many login attempts. Try again in 15 minutes." });
+const signupLimiter = createRateLimiter({ windowMs: 60 * 60 * 1000, max: 5, message: "Too many signup attempts. Try again later." });
 
 // Serve dashboard static files (if you have web UI in /dashboard)
 // Serve dashboard static files (if you have web UI in /dashboard)
@@ -56,7 +75,7 @@ app.get("/", (req, res) => {
 // ==================== AUTHENTICATION ROUTES ====================
 
 // Sign up
-app.post("/api/auth/signup", async (req, res) => {
+app.post("/api/auth/signup", signupLimiter, async (req, res) => {
   try {
     if (process.env.SIGNUPS_ENABLED !== "true") {
       return res.status(403).json({ success: false, message: "Signups are currently closed." });
@@ -64,7 +83,8 @@ app.post("/api/auth/signup", async (req, res) => {
 
     const { username, email, password } = req.body;
 
-    if (!username || !email || !password) {
+    // Reject non-string values (e.g. {"$ne": null}) before they reach a MongoDB query
+    if (typeof username !== "string" || typeof email !== "string" || typeof password !== "string" || !username || !email || !password) {
       return res.status(400).json({ success: false, message: "Username, email, and password are required" });
     }
 
@@ -95,11 +115,11 @@ app.post("/api/auth/signup", async (req, res) => {
 });
 
 // Login
-app.post("/api/auth/login", async (req, res) => {
+app.post("/api/auth/login", loginIpLimiter, loginAccountLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    if (!email || !password) {
+    if (typeof email !== "string" || typeof password !== "string" || !email || !password) {
       return res.status(400).json({ success: false, message: "Email and password are required" });
     }
 
@@ -175,217 +195,20 @@ app.get("/health", (req, res) => {
   }
 });
 
-// Backwards-compatible collect endpoint (if you ever POST logs instead of monitor writing to DB)
-app.post("/collect", async (req, res) => {
-  try {
-    const payload = { ...req.body };
-    if (!payload.website) {
-      return res.status(400).json({ error: "website is required" });
-    }
-    payload.timestamp = payload.timestamp ? new Date(payload.timestamp) : new Date();
-    const entry = new Log(payload);
-    await entry.save();
-    res.json({ message: "Log collected" });
-  } catch (err) {
-    logError(err, { operation: "collectLog", body: req.body }, ERROR_LEVELS.MEDIUM);
-    console.error("❌ Error saving log:", err.message);
-    res.status(500).json({ error: "Failed to save log" });
-  }
+// ==================== MONITORING & ADMIN ROUTES ====================
+// /collect, /stats, /api/add-site, /api/remove-site, /api/incidents/:site, /api/report/:site(/download)
+const monitoringService = createMonitoringService({ Log, Site, slowThreshold: MONITORING_CONFIG.slowThreshold });
+registerMonitoringRoutes(app, {
+  service: monitoringService,
+  authenticateToken,
+  addSite: addNewWebsite,
+  removeSite: removeWebsite,
+  logError,
+  ERROR_LEVELS
 });
 
-// Stats endpoint: aggregate logs per site and return computed metrics
-app.get("/stats", authenticateToken, async (req, res) => {
-  try {
-    // load logs for this user only (limit to recent logs for performance)
-    const limit = parseInt(req.query.limit) || 1000;
-    const logs = await Log.find({ userId: req.userId })
-      .sort({ timestamp: -1 })
-      .limit(limit)
-      .lean();
-
-    // group logs by site
-    const grouped = {};
-    for (const log of logs) {
-      const site = log.website || "unknown";
-      if (!grouped[site]) grouped[site] = [];
-      grouped[site].push(log);
-    }
-
-    // reuse calculateStats logic (kept inline)
-    function calculateStats(logsArr) {
-      const stats = {
-        totalChecks: 0,
-        successes: 0,
-        failures: 0,
-        downtimeEvents: 0,
-        totalDowntime: 0,
-        responseTimes: [],
-        slowRequests: 0,
-        serverErrors: 0,
-        sslExpiryDays: null,
-        latencyHistory: [],
-        statusCodes: {},
-        downtimeTimestamps: [],
-        dnsResolutionTimes: []
-      };
-
-      let lastDownTime = null;
-      for (const log of logsArr) {
-        stats.totalChecks++;
-        if (log.messagetype === "up" || log.success === true) {
-          stats.successes++;
-          if (lastDownTime) {
-            stats.totalDowntime += new Date(log.timestamp) - new Date(lastDownTime);
-            lastDownTime = null;
-          }
-        } else {
-          stats.failures++;
-          if (!lastDownTime) {
-            stats.downtimeEvents++;
-            stats.downtimeTimestamps.push(log.timestamp);
-            lastDownTime = log.timestamp;
-          }
-        }
-        if (typeof log.responseTime === "number") {
-          stats.responseTimes.push(log.responseTime);
-          stats.latencyHistory.push({ time: log.timestamp, latency: log.responseTime });
-          if (log.responseTime > 2000) stats.slowRequests++;
-        }
-        if (log.statusCode) {
-          stats.statusCodes[log.statusCode] = (stats.statusCodes[log.statusCode] || 0) + 1;
-          if (log.statusCode >= 500) stats.serverErrors++;
-        }
-        if (log.sslExpiryDays !== undefined && log.sslExpiryDays !== null) {
-          stats.sslExpiryDays = log.sslExpiryDays;
-        }
-        if (typeof log.dnsResolutionTime === "number") {
-          stats.dnsResolutionTimes.push(log.dnsResolutionTime);
-        }
-      }
-      return stats;
-    }
-
-    const result = {};
-    for (const site in grouped) {
-      const stats = calculateStats(grouped[site]);
-      const responseTimes = stats.responseTimes;
-      const lastLatency = stats.latencyHistory.length > 0 ? stats.latencyHistory[stats.latencyHistory.length - 1].latency : null;
-      const avgLatency = responseTimes.length > 0 ? Math.round(responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length) : null;
-      const minLatency = responseTimes.length > 0 ? Math.min(...responseTimes) : null;
-      const maxLatency = responseTimes.length > 0 ? Math.max(...responseTimes) : null;
-      const lastLog = grouped[site][grouped[site].length - 1];
-      const lastRating = lastLog?.rating || null;
-
-      result[site] = {
-        totalChecks: stats.totalChecks,
-        successes: stats.successes,
-        failures: stats.failures,
-        downtimeEvents: stats.downtimeEvents,
-        uptimePercent: stats.totalChecks > 0 ? ((stats.successes / stats.totalChecks) * 100).toFixed(2) : null,
-        lastResponseTime: lastLatency,
-        averageResponseTime: avgLatency,
-        minResponseTime: minLatency,
-        maxResponseTime: maxLatency,
-        slowRequests: stats.slowRequests,
-        serverErrors: stats.serverErrors,
-        sslExpiryDays: stats.sslExpiryDays,
-        statusCodes: stats.statusCodes,
-        recentDowntimes: stats.downtimeTimestamps.slice(-5),
-        latencyHistory: stats.latencyHistory.slice(-50), // send some history for sparklines
-        lastRating,
-        avgDnsTime: stats.dnsResolutionTimes.length > 0
-          ? Math.round(stats.dnsResolutionTimes.reduce((a, b) => a + b, 0) / stats.dnsResolutionTimes.length)
-          : null
-      };
-    }
-
-    res.json(result);
-  } catch (err) {
-    logError(err, { operation: "getStats" }, ERROR_LEVELS.MEDIUM);
-    console.error("❌ Error reading stats:", err.message);
-    res.status(500).json({ error: "Failed to read stats" });
-  }
-});
-
-// Add site endpoint - used by dashboard to start monitoring immediately
-app.post("/api/add-site", authenticateToken, async (req, res) => {
-  try {
-    const { url } = req.body;
-    if (!url) return res.status(400).json({ success: false, message: "URL is required" });
-
-    const result = await addNewWebsite(url, req.userId);
-    if (!result.success) return res.status(400).json(result);
-
-    res.json(result);
-  } catch (err) {
-    logError(err, { operation: "addSite" }, ERROR_LEVELS.MEDIUM);
-    res.status(500).json({ success: false, message: "Failed to add site" });
-  }
-});
-
-// Remove site endpoint - stops future monitoring for that URL
-app.post("/api/remove-site", authenticateToken, async (req, res) => {
-  try {
-    const { url } = req.body;
-    if (!url) return res.status(400).json({ success: false, message: "URL is required" });
-
-    const result = await removeWebsite(url, req.userId);
-    // Always return success (removeWebsite handles edge cases gracefully)
-    res.json(result);
-  } catch (err) {
-    logError(err, { operation: "removeSite" }, ERROR_LEVELS.MEDIUM);
-    res.status(500).json({ success: false, message: "Failed to remove site" });
-  }
-});
-
-// Cleanup endpoints (unchanged)
-app.get("/cleanup-stats", (req, res) => {
-  try {
-    const stats = dataCleanup.getCleanupStats();
-    res.json(stats);
-  } catch (error) {
-    logError(error, { operation: "cleanupStats" }, ERROR_LEVELS.MEDIUM);
-    res.status(500).json({ error: "Failed to get cleanup stats" });
-  }
-});
-
-app.post("/cleanup", async (req, res) => {
-  try {
-    await dataCleanup.cleanupData();
-    res.json({ message: "Cleanup completed successfully" });
-  } catch (error) {
-    logError(error, { operation: "manualCleanup" }, ERROR_LEVELS.MEDIUM);
-    res.status(500).json({ error: "Cleanup failed" });
-  }
-});
-
-// Cleanup orphaned records (for users deleted directly in MongoDB)
-app.post("/cleanup-orphans", async (req, res) => {
-  try {
-    await cleanupOrphanedData();
-    res.json({ message: "Orphan cleanup completed successfully" });
-  } catch (error) {
-    logError(error, { operation: "orphanCleanup" }, ERROR_LEVELS.MEDIUM);
-    res.status(500).json({ error: "Orphan cleanup failed" });
-  }
-});
-
-// Trigger AI visibility checks manually (used by external cron services)
-app.post("/trigger-ai-checks", async (req, res) => {
-  try {
-    // Optional: Verify API key if set in environment
-    const cronKey = process.env.CRON_API_KEY;
-    if (cronKey && req.headers["x-cron-key"] !== cronKey) {
-      return res.status(401).json({ success: false, error: "Unauthorized" });
-    }
-
-    await runAIVisibilityChecks();
-    res.json({ success: true, message: "AI visibility checks triggered successfully" });
-  } catch (error) {
-    logError(error, { operation: "triggerAIChecks" }, ERROR_LEVELS.MEDIUM);
-    res.status(500).json({ success: false, error: "Failed to trigger AI checks" });
-  }
-});
+// /cleanup-stats, /cleanup, /cleanup-orphans (ADMIN_API_KEY) and /trigger-ai-checks (CRON_API_KEY)
+registerAdminRoutes(app, { dataCleanup, cleanupOrphanedData, runAIVisibilityChecks, logError, ERROR_LEVELS });
 
 // ==================== AI SEARCH VISIBILITY ====================
 // ==================== AI SEARCH VISIBILITY ====================
@@ -533,8 +356,8 @@ app.get("/api/ai-visibility/history", authenticateToken, async (req, res) => {
     const { brandName, keyword } = req.query;
 
     const filter = { userId: req.userId };
-    if (brandName) filter.brandName = new RegExp(brandName, "i");
-    if (keyword) filter.keyword = new RegExp(keyword, "i");
+    if (brandName) filter.brandName = new RegExp(escapeRegex(brandName), "i");
+    if (keyword) filter.keyword = new RegExp(escapeRegex(keyword), "i");
 
     const rawLogs = await AIVisibilityLog.find(filter)
       .sort({ checkedAt: -1 })
@@ -606,8 +429,8 @@ app.post("/api/ai-visibility/monitor", authenticateToken, async (req, res) => {
     // check if already exists
     const exists = await AIVisibilityMonitor.findOne({
       userId: req.userId,
-      brandName: new RegExp(`^${brandName}$`, "i"),
-      keyword: new RegExp(`^${keyword}$`, "i")
+      brandName: new RegExp(`^${escapeRegex(brandName)}$`, "i"),
+      keyword: new RegExp(`^${escapeRegex(keyword)}$`, "i")
     });
 
     if (exists) {
@@ -895,7 +718,11 @@ function shouldRunMonitor(monitor, currentHour, currentMinute, currentDay) {
   return true;
 }
 
-function buildAlertHtml({ username, brandName, keyword, model, changeDescription, checkedAt }) {
+// changeDescription is trusted HTML built by the caller (with its own values escaped); everything else is escaped here
+function buildAlertHtml(fields) {
+  const { changeDescription } = fields;
+  const [username, brandName, keyword, model, checkedAt] =
+    [fields.username, fields.brandName, fields.keyword, fields.model, fields.checkedAt].map(escapeHtml);
   return `
 <!DOCTYPE html>
 <html>
@@ -1044,9 +871,12 @@ async function runAIVisibilityChecks() {
                         ? `[SiteLens] "${brandName}" dropped from AI results (${modelKey})`
                         : `[SiteLens] "${brandName}" rank worsened on ${modelKey}: #${prevLog.rank} → #${result.rank}`;
 
+                      const safeBrand = escapeHtml(brandName);
+                      const prevRank = escapeHtml(prevLog.rank);
+                      const newRank = escapeHtml(result.rank);
                       const changeDescription = statusDropped
-                        ? `<b>${brandName}</b> was previously <span style="color:#16a34a"><b>VISIBLE</b></span> at rank <b>#${prevLog.rank}</b> but is now <span style="color:#dc2626"><b>HIDDEN</b></span>.`
-                        : `<b>${brandName}</b> rank worsened from <span style="color:#16a34a"><b>#${prevLog.rank}</b></span> to <span style="color:#dc2626"><b>#${result.rank}</b></span>.`;
+                        ? `<b>${safeBrand}</b> was previously <span style="color:#16a34a"><b>VISIBLE</b></span> at rank <b>#${prevRank}</b> but is now <span style="color:#dc2626"><b>HIDDEN</b></span>.`
+                        : `<b>${safeBrand}</b> rank worsened from <span style="color:#16a34a"><b>#${prevRank}</b></span> to <span style="color:#dc2626"><b>#${newRank}</b></span>.`;
 
                       const html = buildAlertHtml({
                         username: user.username,
@@ -1144,8 +974,8 @@ app.get("/api/ai-visibility/trend", authenticateToken, async (req, res) => {
 
     const logs = await AIVisibilityLog.find({
       userId: req.userId,
-      brandName: new RegExp(`^${brandName}$`, "i"),
-      keyword: new RegExp(`^${keyword}$`, "i")
+      brandName: new RegExp(`^${escapeRegex(brandName)}$`, "i"),
+      keyword: new RegExp(`^${escapeRegex(keyword)}$`, "i")
     })
       .sort({ checkedAt: 1 })
       .limit(60)
@@ -1179,325 +1009,6 @@ app.get("/api/ai-visibility/trend", authenticateToken, async (req, res) => {
   }
 });
 
-
-// ==================== INCIDENT TIMELINE ====================
-app.get("/api/incidents/:site", authenticateToken, async (req, res) => {
-  try {
-    const site = decodeURIComponent(req.params.site);
-
-    const incidents = await Log.find({
-      userId: req.userId,
-      website: site,
-      messagetype: { $in: ["down", "warn"] }
-    })
-      .sort({ timestamp: -1 })
-      .limit(10)
-      .lean();
-
-    // calculate duration between consecutive down events
-    const allLogs = await Log.find({
-      userId: req.userId,
-      website: site
-    })
-      .sort({ timestamp: 1 })
-      .lean();
-
-    // map each incident with duration
-    const enriched = incidents.map(incident => {
-      const incidentTime = new Date(incident.timestamp);
-
-      // find next "up" log after this incident
-      const recovery = allLogs.find(log =>
-        log.messagetype === "up" &&
-        new Date(log.timestamp) > incidentTime
-      );
-
-      let duration = null;
-      if (recovery) {
-        const ms = new Date(recovery.timestamp) - incidentTime;
-        const minutes = Math.floor(ms / 60000);
-        const seconds = Math.floor((ms % 60000) / 1000);
-        duration = minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
-      }
-
-      return {
-        timestamp: incident.timestamp,
-        errorType: incident.errorType || incident.messagetype,
-        error: incident.error || "Unknown error",
-        responseTime: incident.responseTime,
-        rating: incident.rating,
-        duration
-      };
-    });
-
-    res.json({ success: true, incidents: enriched, site });
-  } catch (err) {
-    console.error("Incidents error:", err.message);
-    res.status(500).json({ success: false, message: "Failed to fetch incidents" });
-  }
-});
-
-// ==================== SITE REPORT (AGGREGATED STATS) ====================
-
-app.get("/api/report/:site", authenticateToken, async (req, res) => {
-  try {
-    const site = decodeURIComponent(req.params.site);
-    const range = req.query.range || "24h"; // 24h, 7d, 30d
-
-    // Calculate timeframe
-    const now = new Date();
-    let startTime;
-    switch (range) {
-      case "7d":
-        startTime = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        break;
-      case "30d":
-        startTime = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-        break;
-      case "24h":
-      default:
-        startTime = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-    }
-
-    // Fetch all logs for the site in the timeframe
-    const logs = await Log.find({
-      userId: req.userId,
-      website: site,
-      timestamp: { $gte: startTime, $lte: now }
-    }).sort({ timestamp: 1 }).lean();
-
-    if (logs.length === 0) {
-      return res.json({
-        success: true,
-        site,
-        range,
-        timeframeLabel: range === "7d" ? "last 7 days" : range === "30d" ? "last 30 days" : "last 24 hours",
-        uptime: 100,
-        avgResponseTime: 0,
-        minResponseTime: 0,
-        maxResponseTime: 0,
-        totalIncidents: 0,
-        totalDowntime: 0,
-        slowRequests: 0,
-        serverErrors: 0,
-        sslStatus: "unknown",
-        summary: `${site} has no data for the selected timeframe.`
-      });
-    }
-
-    // Calculate metrics
-    const totalTime = now.getTime() - startTime.getTime();
-    let downtimeMs = 0;
-    let isCurrentlyDown = false;
-    let downStartTime = null;
-
-    logs.forEach((log, idx) => {
-      if (log.messagetype === "down") {
-        isCurrentlyDown = true;
-        downStartTime = log.timestamp;
-      } else if (log.messagetype === "ok" && isCurrentlyDown) {
-        if (downStartTime) {
-          downtimeMs += log.timestamp.getTime() - downStartTime.getTime();
-        }
-        isCurrentlyDown = false;
-      }
-    });
-
-    // If still down, count until now
-    if (isCurrentlyDown && downStartTime) {
-      downtimeMs += now.getTime() - downStartTime.getTime();
-    }
-
-    const uptime = ((totalTime - downtimeMs) / totalTime) * 100;
-
-    // Response time stats
-    const responseTimes = logs
-      .filter(l => l.response_time_ms && l.messagetype === "ok")
-      .map(l => l.response_time_ms);
-    const avgResponseTime = responseTimes.length > 0
-      ? Math.round(responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length)
-      : 0;
-    const minResponseTime = responseTimes.length > 0 ? Math.min(...responseTimes) : 0;
-    const maxResponseTime = responseTimes.length > 0 ? Math.max(...responseTimes) : 0;
-
-    // Count incidents, slow requests, server errors
-    const incidents = logs.filter(l => l.messagetype === "down");
-    const slowRequests = logs.filter(l => l.response_time_ms > 2000).length;
-    const serverErrors = logs.filter(l => l.status_code >= 500).length;
-
-    // SSL status (most recent)
-    const sslStatus = logs[logs.length - 1]?.ssl_status || "unknown";
-
-    // Generate summary
-    const timeframeLabel = range === "7d" ? "last 7 days" : range === "30d" ? "last 30 days" : "last 24 hours";
-    const summary = `${site} was up ${uptime.toFixed(1)}% over the ${timeframeLabel}, with ${incidents.length} outage${incidents.length !== 1 ? "s" : ""} totaling ${Math.round(downtimeMs / 1000 / 60)} minutes.`;
-
-    res.json({
-      success: true,
-      site,
-      range,
-      timeframeLabel,
-      uptime: parseFloat(uptime.toFixed(2)),
-      avgResponseTime,
-      minResponseTime,
-      maxResponseTime,
-      totalIncidents: incidents.length,
-      totalDowntime: Math.round(downtimeMs / 1000 / 60), // minutes
-      slowRequests,
-      serverErrors,
-      sslStatus,
-      summary,
-      generatedAt: new Date().toISOString()
-    });
-  } catch (err) {
-    console.error("Report error:", err.message);
-    res.status(500).json({ success: false, message: "Failed to generate report" });
-  }
-});
-
-// ==================== SITE REPORT PDF DOWNLOAD ====================
-
-app.get("/api/report/:site/download", authenticateToken, async (req, res) => {
-  try {
-    const site = decodeURIComponent(req.params.site);
-    const range = req.query.range || "24h";
-
-    // Calculate timeframe
-    const now = new Date();
-    let startTime;
-    let rangeLabel = "24h";
-    switch (range) {
-      case "7d":
-        startTime = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        rangeLabel = "7d";
-        break;
-      case "30d":
-        startTime = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-        rangeLabel = "30d";
-        break;
-      default:
-        startTime = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-        rangeLabel = "24h";
-    }
-
-    // Fetch logs
-    const logs = await Log.find({
-      userId: req.userId,
-      website: site,
-      timestamp: { $gte: startTime, $lte: now }
-    }).sort({ timestamp: 1 }).lean();
-
-    // Calculate metrics (same as /api/report/:site)
-    const totalTime = now.getTime() - startTime.getTime();
-    let downtimeMs = 0;
-    let isCurrentlyDown = false;
-    let downStartTime = null;
-
-    logs.forEach((log) => {
-      if (log.messagetype === "down") {
-        isCurrentlyDown = true;
-        downStartTime = log.timestamp;
-      } else if (log.messagetype === "ok" && isCurrentlyDown) {
-        if (downStartTime) {
-          downtimeMs += log.timestamp.getTime() - downStartTime.getTime();
-        }
-        isCurrentlyDown = false;
-      }
-    });
-
-    if (isCurrentlyDown && downStartTime) {
-      downtimeMs += now.getTime() - downStartTime.getTime();
-    }
-
-    const uptime = ((totalTime - downtimeMs) / totalTime) * 100;
-    const responseTimes = logs
-      .filter(l => l.response_time_ms && l.messagetype === "ok")
-      .map(l => l.response_time_ms);
-    const avgResponseTime = responseTimes.length > 0
-      ? Math.round(responseTimes.reduce((a, b) => a + b, 0) / responseTimes.length)
-      : 0;
-    const minResponseTime = responseTimes.length > 0 ? Math.min(...responseTimes) : 0;
-    const maxResponseTime = responseTimes.length > 0 ? Math.max(...responseTimes) : 0;
-    const incidents = logs.filter(l => l.messagetype === "down");
-    const slowRequests = logs.filter(l => l.response_time_ms > 2000).length;
-    const serverErrors = logs.filter(l => l.status_code >= 500).length;
-
-    const timeframeLabel = rangeLabel === "7d" ? "last 7 days" : rangeLabel === "30d" ? "last 30 days" : "last 24 hours";
-    const summary = `${site} was up ${uptime.toFixed(1)}% over the ${timeframeLabel}, with ${incidents.length} outage${incidents.length !== 1 ? "s" : ""} totaling ${Math.round(downtimeMs / 1000 / 60)} minutes.`;
-
-    // Set response headers for PDF download
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${site}-report-${rangeLabel}.pdf"`);
-
-    // Create PDF document
-    const doc = new PDFDocument({ margin: 50 });
-    doc.pipe(res);
-
-    // Header
-    doc.fontSize(24).font('Helvetica-Bold').text('Site Report', { align: 'center' });
-    doc.fontSize(14).font('Helvetica').text(site, { align: 'center' });
-    doc.moveDown(0.5);
-
-    // Metadata
-    doc.fontSize(10).fillColor('#666');
-    doc.text(`Timeframe: ${timeframeLabel.toUpperCase()} | Generated: ${now.toLocaleString()}`);
-    doc.moveDown(1);
-
-    // Summary
-    doc.fontSize(12).fillColor('#000').font('Helvetica-Bold').text('Summary');
-    doc.fontSize(11).font('Helvetica').text(summary);
-    doc.moveDown(1);
-
-    // Stats table
-    doc.fontSize(12).font('Helvetica-Bold').text('Performance Metrics');
-    doc.moveDown(0.3);
-
-    const stats = [
-      ['Metric', 'Value'],
-      ['Uptime', `${uptime.toFixed(2)}%`],
-      ['Avg Response Time', `${avgResponseTime}ms`],
-      ['Min Response Time', `${minResponseTime}ms`],
-      ['Max Response Time', `${maxResponseTime}ms`],
-      ['Total Incidents', `${incidents.length}`],
-      ['Total Downtime', `${Math.round(downtimeMs / 1000 / 60)} min`],
-      ['Slow Requests (>2s)', `${slowRequests}`],
-      ['Server Errors (5xx)', `${serverErrors}`]
-    ];
-
-    // Simple table rendering
-    const colWidth = 250;
-    const rowHeight = 20;
-    let y = doc.y;
-
-    stats.forEach((row, idx) => {
-      const isHeader = idx === 0;
-      const bgColor = isHeader ? '#e0e0e0' : (idx % 2 === 0 ? '#f9f9f9' : '#fff');
-
-      // Draw background
-      doc.rect(50, y, colWidth, rowHeight).fill(bgColor);
-      doc.fillColor('#000');
-
-      // Draw text
-      const font = isHeader ? 'Helvetica-Bold' : 'Helvetica';
-      doc.font(font).fontSize(10);
-      doc.text(row[0], 60, y + 5, { width: 150 });
-      doc.text(row[1], 210, y + 5, { width: 80, align: 'right' });
-
-      y += rowHeight;
-    });
-
-    doc.moveDown(2);
-
-    // Footer
-    doc.fontSize(9).fillColor('#999').text('SiteLens Monitoring Report', { align: 'center' });
-
-    doc.end();
-
-  } catch (err) {
-    console.error("Report PDF error:", err.message);
-    res.status(500).json({ success: false, message: "Failed to generate PDF report" });
-  }
-});
 
 // Start Express
 try {

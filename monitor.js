@@ -10,6 +10,10 @@ import dns from "dns";
 import { connectDB } from "./db.js";
 import Log from "./models/Log.js";
 import Site from "./models/Site.js";
+import User from "./models/User.js";
+import { normalizeUrl, classifyCheckResult, alertStateFromLog, getAlertTransition } from "./utils/monitorLogic.js";
+import { escapeHtml } from "./utils/security.js";
+import { createMonitoringService } from "./services/monitoringService.js";
 
 import {
   WEBSITES,
@@ -38,6 +42,11 @@ const shutdownHandlers = [];
 
 // In-memory stats map
 const dailyStats = {};
+
+// Last known up/down state per `${userId}_${site}`, used to alert only on transitions
+const lastAlertState = new Map();
+
+const monitoringService = createMonitoringService({ Log, Site, slowThreshold: MONITORING_CONFIG.slowThreshold });
 
 // Initialize stats from DB at startup
 async function initializeStats() {
@@ -161,7 +170,7 @@ function generatePDFReport(body, subject) {
 }
 
 // ---------------- Email sending ----------------
-const sendEmail = async (subject, body, attachments = []) => {
+const sendEmail = async (subject, body, attachments = [], to = EMAIL_CONFIG.reportEmail) => {
   try {
     if (isShuttingDown) return console.log("⚠️ Skipping email send - shutting down");
 
@@ -184,9 +193,9 @@ const sendEmail = async (subject, body, attachments = []) => {
       console.log("📧 Sending email...");
       const info = await transporter.sendMail({
         from: `SiteLens Monitor <${EMAIL_CONFIG.user}>`,
-        to: EMAIL_CONFIG.reportEmail,
+        to,
         subject,
-        html: `<p>${String(body).replace(/\n/g, "<br>")}</p>`,
+        html: `<p>${escapeHtml(body).replace(/\n/g, "<br>")}</p>`,
         attachments: finalAttachments,
       });
       console.log("✅ Email sent:", info && (info.messageId || info.response || info.accepted) ? (info.messageId || info.response || info.accepted) : JSON.stringify(info));
@@ -196,6 +205,30 @@ const sendEmail = async (subject, body, attachments = []) => {
     console.error("❌ Email failed:", error && error.message ? error.message : error);
   }
 };
+
+// ---------------- Downtime / recovery alert to the site owner ----------------
+async function notifySiteOwner(userId, site, transition, { ts, error, respTime }) {
+  const owner = await User.findById(userId).select("email").lean();
+  if (!owner?.email) {
+    console.warn(`⚠️ No owner email for ${site} (user ${userId}); alert not sent`);
+    return;
+  }
+  if (transition === "down") {
+    await sendEmail(
+      `🚨 Website Down Alert: ${site}`,
+      `ALERT: ${site} is DOWN.\nTime: ${ts}\nError: ${error || "Unknown error"}\nResponse time: ${respTime}ms`,
+      [],
+      owner.email
+    );
+  } else if (transition === "recovered") {
+    await sendEmail(
+      `✅ Website Recovered: ${site}`,
+      `${site} is back UP.\nTime: ${ts}\nResponse time: ${respTime}ms`,
+      [],
+      owner.email
+    );
+  }
+}
 
 // ---------------- SSL check ----------------
 async function checkSSL(site) {
@@ -277,7 +310,7 @@ async function monitorWebsite(site, userId) {
   const start = Date.now();
   let logData = {};
 
-// Shared headers for all requests
+  // Shared headers for all requests
   const REQUEST_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -288,119 +321,109 @@ async function monitorWebsite(site, userId) {
 
   // Hard cap timeout at 10 seconds regardless of config
   const TIMEOUT = Math.min(MONITORING_CONFIG.requestTimeout || 10000, 10000);
+  // Resolve for every HTTP status; only network errors and timeouts throw
+  const requestOptions = { timeout: TIMEOUT, headers: REQUEST_HEADERS, validateStatus: () => true };
 
-  // Helper: classify error into meaningful categories
-  function classifyError(err, statusCode) {
-    const msg = (err?.message || "").toLowerCase();
-    if (statusCode === 403 || statusCode === 401) return "blocked";
-    if (msg.includes("timeout") || err?.code === "ECONNABORTED") return "timeout";
-    if (statusCode >= 500) return "server_error";
-    if (msg.includes("dns") || msg.includes("enotfound") || msg.includes("econnrefused")) return "down";
-    return "down";
-  }
+  let statusCode = null;
+  let respTime;
+  let requestError = null;
 
   try {
     let response = null;
+    let requestStart = Date.now();
 
     // Step 1: Try HEAD request first (lightweight, no body)
     try {
-      response = await axios.head(site, { timeout: TIMEOUT, headers: REQUEST_HEADERS });
-      console.log(`✅ HEAD succeeded for ${site} → ${response.status}`);
+      response = await axios.head(site, requestOptions);
+      if (response.status >= 400) response = null; // many servers reject HEAD; confirm with GET
+      else console.log(`✅ HEAD succeeded for ${site} → ${response.status}`);
     } catch (headErr) {
-      // Step 2: HEAD failed — fall back to GET
-      console.log(`⚠️ HEAD failed for ${site}, trying GET...`);
-      response = await axios.get(site, { timeout: TIMEOUT, headers: REQUEST_HEADERS });
-      console.log(`✅ GET succeeded for ${site} → ${response.status}`);
+      response = null;
     }
 
-    const respTime = Date.now() - start;
-    const rating = evaluateResponse({ responseTime: respTime, statusCode: response.status });
+    // Step 2: HEAD failed — fall back to GET, timed on its own so the failed HEAD is not counted
+    if (!response) {
+      console.log(`⚠️ HEAD failed for ${site}, trying GET...`);
+      requestStart = Date.now();
+      try {
+        response = await axios.get(site, requestOptions);
+      } catch (getErr) {
+        getErr.elapsed = Date.now() - requestStart;
+        throw getErr;
+      }
+      console.log(`✅ GET responded for ${site} → ${response.status}`);
+    }
 
-    // Update in-memory stats
-    stat.totalChecks++;
-    stat.successes++;
+    statusCode = response.status;
+    respTime = Date.now() - requestStart;
+  } catch (err) {
+    requestError = err;
+    respTime = err.elapsed ?? (Date.now() - start);
+  }
+
+  const result = classifyCheckResult({ statusCode, error: requestError });
+  const ts = new Date().toISOString();
+  const rating = result.errorType === "blocked" ? "acceptable"
+    : result.errorType === "timeout" ? "concerning"
+    : statusCode !== null ? evaluateResponse({ responseTime: respTime, statusCode })
+    : "critical";
+
+  // Update in-memory stats
+  stat.totalChecks++;
+  if (result.available) stat.successes++;
+  else stat.failures++;
+  if (statusCode !== null) {
     stat.responseTimes.push(respTime);
-    stat.latencyHistory.push({ time: new Date().toISOString(), latency: respTime });
+    stat.latencyHistory.push({ time: ts, latency: respTime });
     if (respTime > MONITORING_CONFIG.slowThreshold) stat.slowRequests++;
-    if (response.status >= 500 && response.status < 600) stat.serverErrors++;
-    const codeClass = Math.floor(response.status / 100) + "xx";
+    if (statusCode >= 500) stat.serverErrors++;
+    const codeClass = Math.floor(statusCode / 100) + "xx";
     stat.statusCodes[codeClass] = (stat.statusCodes[codeClass] || 0) + 1;
     if (!stat.sslExpiryDays) stat.sslExpiryDays = await checkSSL(site);
-    stat.lastRating = rating;
+  }
+  if (result.messagetype === "down" || result.errorType === "timeout") {
+    stat.downtimeEvents++;
+    stat.downtimeTimestamps.push(ts);
+  }
+  stat.lastRating = rating;
 
-    logData = {
-      website: site,
-      userId,
-      messagetype: "up",
-      success: true,
-      statusCode: response.status,
-      responseTime: respTime,
-      rating,
-      sslExpiryDays: stat.sslExpiryDays,
-      timestamp: new Date().toISOString(),
-    };
-    console.log(`🚦 ${site} → ${rating.toUpperCase()} (${respTime}ms, code ${response.status})`);
+  logData = {
+    website: site,
+    userId,
+    messagetype: result.messagetype,
+    success: result.success,
+    statusCode,
+    responseTime: respTime,
+    rating,
+    timestamp: ts,
+  };
+  if (result.errorType) logData.errorType = result.errorType;
+  if (statusCode !== null) logData.sslExpiryDays = stat.sslExpiryDays;
+  if (requestError) logData.error = requestError?.message || String(requestError);
+  else if (statusCode >= 400) logData.error = `HTTP ${statusCode}`;
 
-  } catch (err) {
-    const respTime = Date.now() - start;
-    const ts = new Date().toISOString();
-    stat.totalChecks++;
-    stat.failures++;
-
-    // Classify the error properly
-    const statusCode = err?.response?.status || null;
-    const errorType = classifyError(err, statusCode);
-
-    // "blocked" = site is up but rejecting our server → don't count as downtime
-    const isBlocked = errorType === "blocked";
-    const isDown = errorType === "down";
-
-    let rating, label, messagetype;
-    if (isBlocked) {
-      rating = "acceptable";
-      label = "BLOCKED (site is up, rejecting monitor)";
-      messagetype = "up"; // treat as up — site is reachable
-      stat.successes++;   // count as success so uptime isn't penalised
-      stat.failures--;    // undo the failure we just incremented
-    } else if (errorType === "timeout") {
-      rating = "concerning";
-      label = "TIMEOUT";
-      messagetype = "warn";
-      stat.downtimeEvents++;
-      stat.downtimeTimestamps.push(ts);
-    } else {
-      rating = "critical";
-      label = "DOWN";
-      messagetype = "down";
-      stat.downtimeEvents++;
-      stat.downtimeTimestamps.push(ts);
+  if (result.errorType === null) {
+    console.log(`🚦 ${site} → ${rating.toUpperCase()} (${respTime}ms, code ${statusCode})`);
+  } else {
+    const label = { blocked: "BLOCKED (site is up, rejecting monitor)", client_error: "CLIENT ERROR", timeout: "TIMEOUT", server_error: "SERVER ERROR", down: "DOWN" }[result.errorType];
+    console.error(`[${label}] ${site}: ${logData.error || statusCode}`);
+    if (result.errorType !== "blocked") {
+      logError(requestError || new Error(logData.error), { site, responseTime: respTime, rating, label, errorType: result.errorType },
+        result.messagetype === "down" ? ERROR_LEVELS.HIGH : ERROR_LEVELS.MEDIUM);
     }
+  }
 
-    stat.lastRating = rating;
-
-    logData = {
-      website: site,
-      userId,
-      messagetype,
-      success: isBlocked, // blocked = technically up
-      error: err?.message || String(err),
-      errorType,
-      statusCode,
-      responseTime: respTime,
-      rating,
-      timestamp: ts,
-    };
-
-    console.error(`[${label}] ${site}: ${err?.message || err}`);
-    logError(err, { site, responseTime: respTime, rating, label, errorType }, isDown ? ERROR_LEVELS.HIGH : ERROR_LEVELS.MEDIUM);
-
-    // Only send alert for truly down sites, not blocked/timeout
-    if (errorType === "down") {
-      await sendEmail(
-        `🚨 Website Down Alert: ${site}`,
-        `ALERT: ${site} is DOWN.\nTime: ${ts}\nError: ${err?.message || err}\nResponse time: ${respTime}ms`
-      );
+  // Alert the site owner only when the site changes between up and down (not on every failed check)
+  try {
+    if (!lastAlertState.has(statsKey)) {
+      const previousLog = await Log.findOne({ website: site, userId }).sort({ timestamp: -1 }).lean();
+      lastAlertState.set(statsKey, alertStateFromLog(previousLog));
     }
+    const transition = getAlertTransition(lastAlertState.get(statsKey), result.alertState);
+    if (result.alertState) lastAlertState.set(statsKey, result.alertState);
+    if (transition) await notifySiteOwner(userId, site, transition, { ts, error: logData.error, respTime });
+  } catch (alertErr) {
+    logError(alertErr, { site, operation: "downtimeAlert" }, ERROR_LEVELS.MEDIUM);
   }
 
   // Measure DNS resolution time
@@ -455,25 +478,7 @@ async function monitorAllWebsites() {
   }
 }
 
-// ------------------ URL normalizer ------------------
-function normalizeUrl(rawUrl) {
-  let url = rawUrl.trim().toLowerCase();
-
-  // add https:// if missing
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
-
-  try {
-    const parsed = new URL(url);
-
-    // remove trailing slash from pathname (only if it's just "/")
-    if (parsed.pathname === "/") parsed.pathname = "";
-
-    // rebuild clean URL: protocol + hostname + pathname only (drop query/hash)
-    return `${parsed.protocol}//${parsed.hostname}${parsed.pathname}`;
-  } catch {
-    return null; // invalid URL
-  }
-}
+// URL normalizer lives in utils/monitorLogic.js
 
 export async function addNewWebsite(rawUrl, userId) {
   try {
@@ -516,85 +521,21 @@ export async function addNewWebsite(rawUrl, userId) {
 }
 
 // ------------------ removeWebsite API for server.js ------------------
+// Deletes only the requesting user's site record and logs (see services/monitoringService.js)
 export async function removeWebsite(rawUrl, userId) {
   try {
-    if (!rawUrl || typeof rawUrl !== "string") {
-      return { success: false, message: "Invalid URL" };
-    }
-    if (!userId) {
-      return { success: false, message: "User ID required" };
-    }
-    // Build multiple URL variants to avoid trailing-slash / protocol mismatch
-    const buildCandidates = (input) => {
-      const variants = new Set();
-      const trimmed = (input || "").trim();
-      if (trimmed) variants.add(trimmed);
+    const result = await monitoringService.removeSite(rawUrl, userId);
+    if (!result.success) return result;
 
-      let normalized = trimmed;
-      if (normalized && !/^https?:\/\//i.test(normalized)) normalized = "https://" + normalized;
-
-      try {
-        const u = new URL(normalized);
-        const origin = u.origin;
-        const pathname = u.pathname || "/";
-        const noTrailingSlash = (origin + pathname).replace(/\/+$/, "");
-        const withTrailingSlash = noTrailingSlash + "/";
-
-        variants.add(normalized);
-        variants.add(u.href.replace(/\/+$/, ""));
-        variants.add(origin);
-        variants.add(noTrailingSlash);
-        variants.add(withTrailingSlash);
-      } catch (err) {
-        // if URL parsing fails, we still try with the raw trimmed string
-      }
-
-      return Array.from(variants).filter(Boolean);
-    };
-
-    const candidates = buildCandidates(rawUrl);
-    if (candidates.length === 0) {
-      return { success: false, message: "Invalid URL" };
-    }
-
-    // remove site records and logs using any of the candidate forms (for this user only)
-    const deletedSiteResult = await Site.deleteMany({ website: { $in: candidates }, userId });
-    const logResult = await Log.deleteMany({ website: { $in: candidates }, userId });
-
-    // drop in-memory stats variants (user-specific)
+    // drop in-memory stats and alert state variants (user-specific)
     const statsKeyPrefix = `${userId}_`;
-    candidates.forEach((c) => {
+    result.candidates.forEach((c) => {
       delete dailyStats[`${statsKeyPrefix}${c}`];
+      lastAlertState.delete(`${statsKeyPrefix}${c}`);
       delete dailyStats[c]; // fallback for old format
     });
 
-    const removedSite = deletedSiteResult?.deletedCount > 0;
-    let removedLogs = logResult?.deletedCount || 0;
-
-    // Fallback: hostname match (covers stored URLs with paths or protocol differences)
-    if (!removedSite && removedLogs === 0) {
-      try {
-        const urlObj = new URL(candidates[0]);
-        const host = urlObj.hostname.replace(/\./g, "\\.");
-        const hostRegex = new RegExp(`^https?://${host}(/.*)?$`, "i");
-        const hostDeletedSites = await Site.deleteMany({ website: { $regex: hostRegex } });
-        const hostDeletedLogs = await Log.deleteMany({ website: { $regex: hostRegex } });
-        if (hostDeletedSites?.deletedCount) {
-          candidates.push(...candidates.map(() => hostRegex)); // for safety clearing map keys is not needed
-        }
-        removedLogs += hostDeletedLogs?.deletedCount || 0;
-      } catch (e) {
-        // ignore regex fallback errors
-      }
-    }
-
-    return {
-      success: true,
-      message: "Monitoring stopped",
-      removedSite,
-      removedLogs,
-      note: removedSite || removedLogs > 0 ? undefined : "No matching site/logs; treated as removed",
-    };
+    return result;
   } catch (err) {
     logError(err, { operation: "removeWebsite" }, ERROR_LEVELS.MEDIUM);
     return { success: false, message: err.message || "Failed to remove site" };
