@@ -10,6 +10,7 @@ const logSchema = new mongoose.Schema({
   rating: { type: String },
   sslExpiryDays: { type: Number },
   error: { type: String },
+  errorType: { type: String }, // blocked, client_error, timeout, server_error, down
   timestamp: { type: Date, default: Date.now },
   dnsResolutionTime: { type: Number }
 
