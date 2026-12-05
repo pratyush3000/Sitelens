@@ -1,10 +1,37 @@
 import jwt from "jsonwebtoken";
 
-const JWT_SECRET = process.env.JWT_SECRET || "your-secret-key-change-in-production";
+const MIN_SECRET_LENGTH = 32;
+
+// Read the JWT secret at call time. There is no fallback: a missing or weak secret is a startup error.
+export function getJwtSecret() {
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    throw new Error("JWT_SECRET is not set. Refusing to sign or verify tokens.");
+  }
+  if (secret.length < MIN_SECRET_LENGTH) {
+    throw new Error(`JWT_SECRET must be at least ${MIN_SECRET_LENGTH} characters long.`);
+  }
+  return secret;
+}
+
+// Called once at startup so the app fails fast instead of on the first login
+export function assertJwtSecret() {
+  getJwtSecret();
+}
 
 // Generate JWT token
 export function generateToken(userId) {
-  return jwt.sign({ userId }, JWT_SECRET, { expiresIn: "7d" });
+  return jwt.sign({ userId }, getJwtSecret(), { expiresIn: "7d", algorithm: "HS256" });
+}
+
+function verifyToken(token, res, req, next) {
+  jwt.verify(token, getJwtSecret(), { algorithms: ["HS256"] }, (err, decoded) => {
+    if (err || !decoded?.userId) {
+      return res.status(403).json({ success: false, message: "Invalid or expired token" });
+    }
+    req.userId = decoded.userId;
+    next();
+  });
 }
 
 // Verify JWT token middleware
@@ -16,13 +43,7 @@ export function authenticateToken(req, res, next) {
     return res.status(401).json({ success: false, message: "Access token required" });
   }
 
-  jwt.verify(token, JWT_SECRET, (err, decoded) => {
-    if (err) {
-      return res.status(403).json({ success: false, message: "Invalid or expired token" });
-    }
-    req.userId = decoded.userId;
-    next();
-  });
+  verifyToken(token, res, req, next);
 }
 
 // Optional: verify token from cookie (for web)
@@ -33,12 +54,5 @@ export function authenticateTokenCookie(req, res, next) {
     return res.status(401).json({ success: false, message: "Access token required" });
   }
 
-  jwt.verify(token, JWT_SECRET, (err, decoded) => {
-    if (err) {
-      return res.status(403).json({ success: false, message: "Invalid or expired token" });
-    }
-    req.userId = decoded.userId;
-    next();
-  });
+  verifyToken(token, res, req, next);
 }
-

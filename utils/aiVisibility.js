@@ -15,11 +15,12 @@ export async function checkBrandVisibility(prompt, model, allNames, retryCount =
   if (model === "gemini") {
     if (!geminiKey) throw new Error("Gemini API key not configured");
 
+    // Key goes in a header, not the URL, so it cannot leak through logged URLs or error messages
     const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "x-goog-api-key": geminiKey },
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }]
         })
@@ -38,7 +39,6 @@ export async function checkBrandVisibility(prompt, model, allNames, retryCount =
     if (!openrouterKey) throw new Error("OpenRouter API key not configured");
 
     console.log("🔄 [OPENROUTER] Calling free model (pinned with auto-router fallback)...");
-    console.log(`📋 [OPENROUTER] API Key configured: ${openrouterKey ? "✅ YES (length: " + openrouterKey.length + ")" : "❌ NO"}`);
     console.log(`📋 [OPENROUTER] Primary model (pinned): ${PINNED_FREE_MODEL}`);
     console.log(`📋 [OPENROUTER] Fallback (auto-router): ${OPENROUTER_AUTO_ROUTER}`);
     console.log(`📋 [OPENROUTER] Prompt length: ${prompt.length} chars`);
@@ -65,7 +65,6 @@ export async function checkBrandVisibility(prompt, model, allNames, retryCount =
     };
 
     console.log(`🚀 [OPENROUTER] Sending request to https://openrouter.ai/api/v1/chat/completions`);
-    console.log(`🔐 [OPENROUTER] Auth header: Bearer ${openrouterKey.substring(0, 10)}...${openrouterKey.substring(openrouterKey.length - 5)}`);
 
     let openrouterRes;
     try {

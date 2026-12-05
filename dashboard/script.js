@@ -5,12 +5,28 @@ let timer = null;
 
 const $ = id => document.getElementById(id);
 
+// ================= ESCAPING =================
+// Escape any server/user value before it goes into innerHTML
+function esc(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Encode a value as a JS string literal for an inline onclick="fn(...)" attribute
+function jsArg(value) {
+  return esc(JSON.stringify(String(value ?? "")));
+}
+
 // ================= TOAST NOTIFICATIONS =================
 function showToast(message, type = 'info', duration = 4000) {
   const toast = document.createElement('div');
-  toast.className = `toast ${type}`;
+  toast.className = `toast ${esc(type)}`;
   toast.innerHTML = `
-    <span>${message}</span>
+    <span>${esc(message)}</span>
     <span class="toast-close" onclick="this.parentElement.remove()">×</span>
   `;
   document.body.appendChild(toast);
@@ -220,7 +236,7 @@ function makeCard(site, s){
 
   const header = document.createElement("div");
   header.className = "row";
-  header.innerHTML = `<h3>${site}</h3><div class="${statusClass(s.lastRating)}">${s.lastRating || "N/A"}</div>`;
+  header.innerHTML = `<h3>${esc(site)}</h3><div class="${esc(statusClass(s.lastRating))}">${esc(s.lastRating || "N/A")}</div>`;
   card.appendChild(header);
 
   const row1 = document.createElement("div");
@@ -290,7 +306,7 @@ let activeChart = null; // track chart instance to destroy before re-rendering
 
 async function showDrawer(site){
   const content = $("drawerContent");
-  content.innerHTML = `<h2>${site}</h2><div class="padded small">Loading...</div>`;
+  content.innerHTML = `<h2>${esc(site)}</h2><div class="padded small">Loading...</div>`;
   $("drawer").classList.remove("hidden");
   document.getElementById("drawerOverlay").classList.remove("hidden");
 
@@ -437,7 +453,7 @@ window.loadSiteReport = async function(site, range) {
     // Render report summary
     summaryDiv.innerHTML = `
       <div style="background: #f9f9f9; padding: 12px; border-radius: 6px; margin-bottom: 12px;">
-        <p style="margin: 0; font-size: 0.95em; line-height: 1.5; color: #1a1a1a;">${data.summary}</p>
+        <p style="margin: 0; font-size: 0.95em; line-height: 1.5; color: #1a1a1a;">${esc(data.summary)}</p>
       </div>
       <div class="drawer-stats-grid">
         <div class="drawer-stat">
@@ -544,6 +560,7 @@ async function loadIncidents(site) {
       const typeLabel = inc.errorType === "blocked" ? "Blocked"
         : inc.errorType === "timeout" ? "Timeout"
         : inc.errorType === "server_error" ? "Server Error"
+        : inc.errorType === "client_error" ? "Page Error (4xx)"
         : "Down";
 
       return `
@@ -554,9 +571,9 @@ async function loadIncidents(site) {
             <span class="incident-time">${time}</span>
           </div>
           <div class="incident-details">
-            ${inc.duration ? `<span class="incident-detail">⏱️ Duration: ${inc.duration}</span>` : `<span class="incident-detail">⏱️ Still recovering or unknown</span>`}
-            ${inc.responseTime ? `<span class="incident-detail">📡 Response: ${inc.responseTime}ms</span>` : ""}
-            ${inc.error ? `<span class="incident-detail error-msg">❌ ${inc.error.substring(0, 80)}</span>` : ""}
+            ${inc.duration ? `<span class="incident-detail">⏱️ Duration: ${esc(inc.duration)}</span>` : `<span class="incident-detail">⏱️ Still recovering or unknown</span>`}
+            ${inc.responseTime ? `<span class="incident-detail">📡 Response: ${esc(inc.responseTime)}ms</span>` : ""}
+            ${inc.error ? `<span class="incident-detail error-msg">❌ ${esc(String(inc.error).substring(0, 80))}</span>` : ""}
           </div>
         </div>
       `;
@@ -717,7 +734,7 @@ window.checkVisibility = async function() {
   // Show loading state
   resultsDiv.innerHTML = `
     <div class="ai-result-card loading">
-      <div class="ai-checking">⏳ Checking Gemini & Llama about "${keyword}"...</div>
+      <div class="ai-checking">⏳ Checking Gemini &amp; Llama about "${esc(keyword)}"...</div>
     </div>
   `;
 
@@ -734,7 +751,7 @@ window.checkVisibility = async function() {
     const data = await res.json();
 
     if (!data.success) {
-      resultsDiv.innerHTML = `<div class="ai-result-card error">❌ ${data.message}</div>`;
+      resultsDiv.innerHTML = `<div class="ai-result-card error">❌ ${esc(data.message)}</div>`;
       showToast(data.message || "Check failed", 'error');
       return;
     }
@@ -744,7 +761,7 @@ const checkedAt = new Date(data.checkedAt).toLocaleString();
 
 // rank badge
 const rankBadge = isVisible
-  ? `<span class="ai-rank-badge">🏆 Rank #${data.rank}</span>`
+  ? `<span class="ai-rank-badge">🏆 Rank #${esc(data.rank)}</span>`
   : "";
 
 // Internal details section with model source tracking
@@ -755,8 +772,8 @@ if (data.internalDetails) {
     const sourceLabel = result.modelSource === "auto-router" ? "🔄 Auto-Router" : "📌 Pinned";
     return `
       <div class="internal-model-result" style="padding: 8px; margin: 4px 0; background: #f5f5f5; border-radius: 4px;">
-        <strong>${model.toUpperCase()}</strong> <span style="color: #999; font-size: 0.9em;">${sourceLabel}</span><br>
-        ${modelIsVisible ? "✅ VISIBLE" : "❌ HIDDEN"} ${modelIsVisible ? `(Rank #${result.rank})` : ""}
+        <strong>${esc(model.toUpperCase())}</strong> <span style="color: #999; font-size: 0.9em;">${sourceLabel}</span><br>
+        ${modelIsVisible ? "✅ VISIBLE" : "❌ HIDDEN"} ${modelIsVisible ? `(Rank #${esc(result.rank)})` : ""}
       </div>
     `;
   }).join("");
@@ -774,7 +791,7 @@ const card = document.createElement("div");
 card.className = `ai-result-card ${isVisible ? "visible" : "hidden-result"}`;
 card.innerHTML = `
   <div class="ai-result-header">
-    <span class="ai-brand">${data.brandName}</span>
+    <span class="ai-brand">${esc(data.brandName)}</span>
     <div class="ai-badges">
       <span class="ai-badge ${isVisible ? "badge good" : "badge bad"}">
         ${isVisible ? "✅ VISIBLE" : "❌ NOT VISIBLE"}
@@ -782,8 +799,8 @@ card.innerHTML = `
       ${rankBadge}
     </div>
   </div>
-  <div class="ai-keyword">🔍 Keyword: "${data.keyword}"</div>
-  <div class="ai-status">📊 ${data.status}</div>
+  <div class="ai-keyword">🔍 Keyword: "${esc(data.keyword)}"</div>
+  <div class="ai-status">📊 ${esc(data.status)}</div>
   <div class="ai-time">🕐 Checked at ${checkedAt}</div>
   ${internalDetailsHTML}
 `;
@@ -839,14 +856,14 @@ async function loadAIHistory() {
             const isVisible = log.rank !== null;
             return `
             <tr>
-              <td>${log.brandName}</td>
-              <td>${log.keyword}</td>
+              <td>${esc(log.brandName)}</td>
+              <td>${esc(log.keyword)}</td>
               <td>
                 <span class="${isVisible ? "badge good" : "badge bad"}">
-                  ${log.status}
+                  ${esc(log.status)}
                 </span>
               </td>
-              <td>${log.rank ? `#${log.rank}` : "—"}</td>
+              <td>${log.rank ? `#${esc(log.rank)}` : "—"}</td>
               <td>${new Date(log.checkedAt).toLocaleString()}</td>
             </tr>
           `;
@@ -1118,27 +1135,27 @@ async function loadMonitors() {
             return `
             <tr>
               <td>
-                <strong>${m.brandName}</strong>
+                <strong>${esc(m.brandName)}</strong>
                 ${m.aliases && m.aliases.length > 0
-                  ? `<div class="ai-aliases">Aliases: ${m.aliases.join(", ")}</div>`
+                  ? `<div class="ai-aliases">Aliases: ${esc(m.aliases.join(", "))}</div>`
                   : ""}
               </td>
-              <td>${m.keyword}</td>
+              <td>${esc(m.keyword)}</td>
               <td>${statusLabel}</td>
               <td>${runStatus}</td>
-              <td><span class="badge-subtle">${modelLabel}</span></td>
-              <td>${scheduleLabel}</td>
-              <td>${timeLabel}${dayLabel}${tzLabel}</td>
-              <td><span style="font-weight:500">${lastChecked}</span></td>
-              <td><span style="font-weight:500">${nextCheck}</span></td>
+              <td><span class="badge-subtle">${esc(modelLabel)}</span></td>
+              <td>${esc(scheduleLabel)}</td>
+              <td>${esc(timeLabel + dayLabel + tzLabel)}</td>
+              <td><span style="font-weight:500">${esc(lastChecked)}</span></td>
+              <td><span style="font-weight:500">${esc(nextCheck)}</span></td>
               <td class="monitor-actions">
-                <button class="btn-outline" onclick="showTrend('${m.brandName}', '${m.keyword}')" title="View trend chart">📈</button>
-                <button class="btn-primary" onclick="runCheckNow('${m._id}', '${m.brandName}')" title="Run check now">▶</button>
+                <button class="btn-outline" onclick="showTrend(${jsArg(m.brandName)}, ${jsArg(m.keyword)})" title="View trend chart">📈</button>
+                <button class="btn-primary" onclick="runCheckNow(${jsArg(m._id)}, ${jsArg(m.brandName)})" title="Run check now">▶</button>
                 ${m.skipNextCheck
-                  ? `<button class="btn-primary" onclick="resumeCheck('${m._id}')" title="Resume monitoring">▶</button>`
-                  : `<button class="btn-outline" onclick="cancelNextCheck('${m._id}')" title="Skip next check">⏸</button>`
+                  ? `<button class="btn-primary" onclick="resumeCheck(${jsArg(m._id)})" title="Resume monitoring">▶</button>`
+                  : `<button class="btn-outline" onclick="cancelNextCheck(${jsArg(m._id)})" title="Skip next check">⏸</button>`
                 }
-                <button class="btn-remove" onclick="deleteMonitor('${m._id}')" title="Remove monitor">×</button>
+                <button class="btn-remove" onclick="deleteMonitor(${jsArg(m._id)})" title="Remove monitor">×</button>
               </td>
             </tr>
           `;
@@ -1223,10 +1240,10 @@ window.runCheckNow = async function(id, brandName) {
       statusDiv.style.background = "#f0fdf4";
       statusDiv.style.color = "#16a34a";
       statusDiv.innerHTML = `
-        ✅ <b>Check completed for ${data.brandName}</b><br>
-        Models checked: ${data.checksRun}/2<br>
-        Status: ${data.status}<br>
-        Rank: ${data.rank ? '#' + data.rank : 'Not visible'}<br>
+        ✅ <b>Check completed for ${esc(data.brandName)}</b><br>
+        Models checked: ${esc(data.checksRun)}/2<br>
+        Status: ${esc(data.status)}<br>
+        Rank: ${data.rank ? '#' + esc(data.rank) : 'Not visible'}<br>
         Checked at: ${new Date(data.checkedAt).toLocaleString()}
       `;
       loadMonitors();
