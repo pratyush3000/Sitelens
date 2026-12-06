@@ -1,6 +1,8 @@
 import dotenv from "dotenv";
 dotenv.config();
 
+import { intInRange } from "./utils/env.js";
+
 // Website monitoring configuration
 export const WEBSITES = [];
 
@@ -16,9 +18,10 @@ export const MONITORING_CONFIG = {
   // Request timeout in milliseconds
   requestTimeout: parseInt(process.env.REQUEST_TIMEOUT) || 10000,
   
-  // Daily report time (24-hour format)
-  reportHour: parseInt(process.env.REPORT_HOUR) || 21,
-  reportMinute: parseInt(process.env.REPORT_MINUTE) || 13 ,
+  // Daily report time in UTC (24-hour format). IST = UTC + 5:30, e.g. 9:00 PM IST is REPORT_HOUR=15, REPORT_MINUTE=30.
+  // 0 is a valid hour/minute (the old `parseInt(...) || default` turned 0 into the default).
+  reportHour: intInRange(process.env.REPORT_HOUR, 0, 23, 21),
+  reportMinute: intInRange(process.env.REPORT_MINUTE, 0, 59, 13),
   
   // Server settings
   serverPort: parseInt(process.env.PORT) || 3000,
@@ -27,7 +30,28 @@ export const MONITORING_CONFIG = {
   // Data retention settings
   dataRetentionDays: parseInt(process.env.DATA_RETENTION_DAYS) || 7, // Keep data for 7 days
   maxEntriesPerSite: parseInt(process.env.MAX_ENTRIES_PER_SITE) || 1000, // Max entries per website
-  cleanupInterval: parseInt(process.env.CLEANUP_INTERVAL) || 3600000 // Cleanup every hour
+  cleanupInterval: parseInt(process.env.CLEANUP_INTERVAL) || 3600000, // Cleanup every hour
+
+  // Where monitoring runs: "embedded" (inside the web service) or "worker" (separate worker.js; web runs no checks)
+  mode: process.env.MONITOR_MODE === "worker" ? "worker" : "embedded",
+  concurrency: parseInt(process.env.MONITOR_CONCURRENCY) || 20, // max checks in flight
+  checkTimeoutMs: parseInt(process.env.CHECK_TIMEOUT_MS) || 15000, // overall budget per check (HTTP + DNS)
+  siteRefreshMs: parseInt(process.env.SITE_REFRESH_MS) || 15000, // how often the site list is reloaded
+  sslRefreshMs: parseInt(process.env.SSL_REFRESH_MS) || 6 * 60 * 60 * 1000, // SSL expiry re-check per site
+  downConfirmations: parseInt(process.env.DOWN_CONFIRMATIONS) || 2, // consecutive down checks before a DOWN alert
+  shutdownTimeoutMs: parseInt(process.env.SHUTDOWN_TIMEOUT_MS) || 20000, // wait for in-flight checks on shutdown
+
+  // Distributed lease (only the holder runs checks)
+  leaseTtlMs: parseInt(process.env.LEASE_TTL_MS) || 30000,
+  leaseRenewMs: parseInt(process.env.LEASE_RENEW_MS) || 5000,
+  leaseValidityMs: parseInt(process.env.LEASE_VALIDITY_MS) || 20000, // local ownership window after a successful renewal
+
+  // Heartbeat / health
+  heartbeatMs: parseInt(process.env.HEARTBEAT_MS) || 10000,
+  workerStaleAfterMs: parseInt(process.env.WORKER_STALE_AFTER_MS) || 90000,
+
+  // Raw log retention via MongoDB TTL (applies to logs written from now on)
+  logRetentionDays: parseInt(process.env.LOG_RETENTION_DAYS) || 30
 };
 
 // Email configuration

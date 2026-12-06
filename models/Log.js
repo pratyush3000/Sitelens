@@ -1,4 +1,12 @@
 import mongoose from "mongoose";
+import { MONITORING_CONFIG } from "../config.js";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Expiry for a raw log written at `from`. Logs without expiresAt (all logs written before this field existed) never expire.
+export function computeLogExpiry(from = new Date(), retentionDays = MONITORING_CONFIG.logRetentionDays) {
+  return new Date(from.getTime() + retentionDays * DAY_MS);
+}
 
 const logSchema = new mongoose.Schema({
   website: { type: String, required: true },
@@ -12,12 +20,16 @@ const logSchema = new mongoose.Schema({
   error: { type: String },
   errorType: { type: String }, // blocked, client_error, timeout, server_error, down
   timestamp: { type: Date, default: Date.now },
-  dnsResolutionTime: { type: Number }
+  dnsResolutionTime: { type: Number },
+  expiresAt: { type: Date, default: () => computeLogExpiry() } // raw-log retention (LOG_RETENTION_DAYS)
 
 });
 
 // Index for efficient queries
 logSchema.index({ userId: 1, website: 1, timestamp: -1 });
+
+// TTL: MongoDB deletes a log once its expiresAt has passed. Documents without expiresAt are never deleted.
+logSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 const Log = mongoose.model("Log", logSchema);
 

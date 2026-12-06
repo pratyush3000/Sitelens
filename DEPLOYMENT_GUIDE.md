@@ -110,6 +110,8 @@ Fill in these settings:
 - **Build Command:** `npm install`
 - **Start Command:** `npm start`
 
+> Website checks can run in a separate Render Background Worker (`npm run worker`). See [MONITORING_WORKER.md](MONITORING_WORKER.md) for setup, rollout and rollback.
+
 ### 3.4 Set Environment Variables
 Click **"Advanced"** → **"Add Environment Variable"** and add:
 
@@ -136,6 +138,15 @@ EMAIL_SERVICE = gmail
 ```
 PORT = 3000
 ```
+
+```
+JWT_SECRET = (at least 32 random characters; the server refuses to start without it)
+```
+
+Generate one with `node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"`.
+Optional: `SIGNUPS_ENABLED` (leave unset to keep signups closed), `ADMIN_API_KEY`, `CRON_API_KEY`,
+`GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `REPORT_HOUR`/`REPORT_MINUTE`. The full list for the web service and
+the worker is in [MONITORING_WORKER.md](MONITORING_WORKER.md#environment-variables).
 
 **Note:** For Gmail App Password:
 1. Go to Google Account → Security

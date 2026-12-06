@@ -90,3 +90,38 @@ export function getAlertTransition(previousState, nextState) {
   if (nextState === "up" && previousState === "down") return "recovered";
   return null;
 }
+
+// ------------------ Alert confirmation (Phase 1A) ------------------
+// state: { confirmed: "up" | "down" | null, consecutiveDown: number }
+// A DOWN alert is sent only after `confirmations` consecutive down checks; one up check recovers.
+// Inconclusive checks (alertState null, e.g. timeouts) change nothing.
+export function advanceAlertState(state, alertState, { confirmations = 2 } = {}) {
+  const current = { confirmed: state?.confirmed ?? null, consecutiveDown: state?.consecutiveDown ?? 0 };
+  const needed = Math.max(1, confirmations);
+
+  if (alertState === "down") {
+    const consecutiveDown = current.consecutiveDown + 1;
+    if (consecutiveDown >= needed && current.confirmed !== "down") {
+      return { state: { confirmed: "down", consecutiveDown }, transition: "down" };
+    }
+    return { state: { confirmed: current.confirmed, consecutiveDown }, transition: null };
+  }
+
+  if (alertState === "up") {
+    const transition = current.confirmed === "down" ? "recovered" : null;
+    return { state: { confirmed: "up", consecutiveDown: 0 }, transition };
+  }
+
+  return { state: current, transition: null };
+}
+
+// Rebuild the alert state after a restart from the most recent logs (newest first).
+// Replays them oldest → newest so a single stored down log is "pending", not yet confirmed.
+export function restoreAlertState(recentLogsNewestFirst = [], { confirmations = 2 } = {}) {
+  let state = { confirmed: null, consecutiveDown: 0 };
+  const replay = [...recentLogsNewestFirst].reverse();
+  for (const log of replay) {
+    state = advanceAlertState(state, alertStateFromLog(log), { confirmations }).state;
+  }
+  return state;
+}

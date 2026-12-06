@@ -5,12 +5,12 @@ import fs from "fs";
 import path from "path";
 import cors from "cors";
 
-import { connectDB } from "./db.js";
+import { connectDB, disconnectDB, isDbConnected } from "./db.js";
 import Log from "./models/Log.js";
 import Site from "./models/Site.js";
 import User from "./models/User.js";
 
-import { MONITORING_CONFIG, validateEnvironment } from "./config.js";
+import { MONITORING_CONFIG, EMAIL_CONFIG, validateEnvironment } from "./config.js";
 import { logError, performHealthCheck, ERROR_LEVELS } from "./utils/errorHandler.js";
 import { DataCleanup, startCleanupScheduler } from "./utils/dataCleanup.js";
 import { authenticateToken, generateToken } from "./utils/auth.js";
@@ -24,12 +24,35 @@ import { registerMonitoringRoutes } from "./routes/monitoringRoutes.js";
 import { registerAdminRoutes } from "./routes/adminRoutes.js";
 import cron from "node-cron";
 
-import monitorModule, { addNewWebsite, removeWebsite } from "./monitor.js"; // importing monitor starts monitoring in that module
+import mongoose from "mongoose";
+import DailyReport from "./models/DailyReport.js";
+import WorkerStatus from "./models/WorkerStatus.js";
+import { createMonitoringRuntime } from "./monitoring/runtime.js";
+import { createMongoLeaseStore, LEASE_COLLECTION } from "./monitoring/lease.js";
+import { getMonitoringHealth } from "./monitoring/heartbeat.js";
 import AIVisibilityLog from "./models/AIVisibilityLog.js";
 import AIVisibilityMonitor from "./models/AIVisibilityMonitor.js";
 // Connect DB and validate
 await connectDB();
 validateEnvironment();
+
+// Website monitoring. MONITOR_MODE=worker: checks run in worker.js and this web process runs none.
+// MONITOR_MODE=embedded (default): checks run here. Either way only the holder of the MongoDB lease runs checks.
+let monitoringRuntime = null;
+if (MONITORING_CONFIG.mode === "embedded") {
+  await DailyReport.init();
+  monitoringRuntime = createMonitoringRuntime({
+    mode: "embedded",
+    config: MONITORING_CONFIG,
+    emailConfig: EMAIL_CONFIG,
+    models: { Log, Site, User, DailyReport, WorkerStatus },
+    leaseStore: createMongoLeaseStore({ getCollection: () => mongoose.connection.db.collection(LEASE_COLLECTION) }),
+    isDbReady: () => isDbConnected()
+  });
+  monitoringRuntime.start();
+} else {
+  console.log("ℹ️ MONITOR_MODE=worker: website checks run in the separate worker process");
+}
 
 // Verify API keys for AI visibility (never log key material)
 const geminiKey = process.env.GEMINI_API_KEY;
@@ -185,9 +208,17 @@ const LOG_FILE = path.join(process.cwd(), "monitor_logs.json"); // kept for comp
 const dataCleanup = new DataCleanup(LOG_FILE);
 
 // Health endpoint
-app.get("/health", (req, res) => {
+app.get("/health", async (req, res) => {
   try {
     const health = performHealthCheck();
+    health.services.database = isDbConnected() ? "healthy" : "disconnected";
+    health.monitoring = await getMonitoringHealth({
+      WorkerStatus,
+      configuredMode: MONITORING_CONFIG.mode,
+      staleAfterMs: MONITORING_CONFIG.workerStaleAfterMs,
+      isDbReady: () => isDbConnected()
+    });
+    if (health.monitoring.status !== "healthy" || health.services.database !== "healthy") health.status = "degraded";
     res.json(health);
   } catch (error) {
     logError(error, { operation: "healthCheck" }, ERROR_LEVELS.MEDIUM);
@@ -201,8 +232,17 @@ const monitoringService = createMonitoringService({ Log, Site, slowThreshold: MO
 registerMonitoringRoutes(app, {
   service: monitoringService,
   authenticateToken,
-  addSite: addNewWebsite,
-  removeSite: removeWebsite,
+  // New/removed sites are picked up by the scheduler's periodic refresh (within SITE_REFRESH_MS); embedded mode refreshes immediately
+  addSite: async (url, userId) => {
+    const result = await monitoringService.addSite(url, userId);
+    if (result.success) monitoringRuntime?.refreshSoon();
+    return result;
+  },
+  removeSite: async (url, userId) => {
+    const result = await monitoringService.removeSite(url, userId);
+    if (result.success) monitoringRuntime?.refreshSoon();
+    return result;
+  },
   logError,
   ERROR_LEVELS
 });
@@ -1027,6 +1067,34 @@ try {
   logError(error, { operation: "serverStartup", port: PORT }, ERROR_LEVELS.CRITICAL);
   process.exit(1);
 }
+
+// Graceful shutdown (Render sends SIGTERM on deploy/restart): finish running checks, release the lease, close MongoDB
+let shuttingDown = false;
+async function shutdownServer(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`🔄 ${signal} received, shutting down...`);
+  const force = setTimeout(() => process.exit(1), MONITORING_CONFIG.shutdownTimeoutMs + 5000);
+  force.unref();
+  try {
+    if (monitoringRuntime) await monitoringRuntime.stop();
+    await disconnectDB();
+    process.exit(0);
+  } catch (err) {
+    console.error("❌ Shutdown failed:", err.message);
+    process.exit(1);
+  }
+}
+process.on("SIGTERM", () => shutdownServer("SIGTERM"));
+process.on("SIGINT", () => shutdownServer("SIGINT"));
+// Same as before Phase 1A (these handlers used to live in monitor.js): log rejections, exit on uncaught exceptions
+process.on("unhandledRejection", reason => {
+  logError(new Error(`Unhandled Rejection: ${reason?.message || reason}`), {}, ERROR_LEVELS.HIGH);
+});
+process.on("uncaughtException", err => {
+  logError(err, { type: "uncaughtException" }, ERROR_LEVELS.CRITICAL);
+  shutdownServer("uncaughtException");
+});
 
 export default app;
 

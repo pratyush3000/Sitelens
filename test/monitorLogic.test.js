@@ -1,7 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeUrl, buildUrlCandidates, classifyCheckResult, alertStateFromLog, getAlertTransition } from "../utils/monitorLogic.js";
+import { normalizeUrl, buildUrlCandidates, classifyCheckResult, alertStateFromLog, getAlertTransition, advanceAlertState, restoreAlertState } from "../utils/monitorLogic.js";
 
 describe("HTTP status classification", () => {
   const cases = [
@@ -112,5 +112,53 @@ describe("alert transition logic", () => {
     assert.equal(alertStateFromLog(null), null);
     // still down after restart → no duplicate alert
     assert.equal(getAlertTransition(alertStateFromLog({ messagetype: "down" }), "down"), null);
+  });
+});
+
+// ---------------- Phase 1A: alert confirmation ----------------
+
+describe("advanceAlertState (2 confirmations)", () => {
+  const run = seq => {
+    let state;
+    return seq.map(s => {
+      const r = advanceAlertState(state, s, { confirmations: 2 });
+      state = r.state;
+      return r.transition;
+    });
+  };
+
+  test("first down is pending, second confirms", () => {
+    assert.deepEqual(run(["up", "down", "down"]), [null, null, "down"]);
+  });
+  test("no repeated DOWN while still down", () => {
+    assert.deepEqual(run(["down", "down", "down", "down"]), [null, "down", null, null]);
+  });
+  test("one up recovers a confirmed outage", () => {
+    assert.deepEqual(run(["down", "down", "up"]), [null, "down", "recovered"]);
+  });
+  test("an unconfirmed blip never alerts and never 'recovers'", () => {
+    assert.deepEqual(run(["up", "down", "up", "down", "up"]), [null, null, null, null, null]);
+  });
+  test("inconclusive (null) results neither count nor reset", () => {
+    assert.deepEqual(run(["down", null, "down"]), [null, null, "down"]);
+  });
+  test("confirmations: 1 alerts immediately", () => {
+    assert.equal(advanceAlertState(undefined, "down", { confirmations: 1 }).transition, "down");
+  });
+});
+
+describe("restoreAlertState", () => {
+  const log = (messagetype, statusCode) => ({ messagetype, statusCode });
+  test("two stored down logs = confirmed down", () => {
+    assert.deepEqual(restoreAlertState([log("down", 500), log("down", 500), log("up", 200)]), { confirmed: "down", consecutiveDown: 2 });
+  });
+  test("one stored down log after an up = pending", () => {
+    assert.deepEqual(restoreAlertState([log("down", 500), log("up", 200)]), { confirmed: "up", consecutiveDown: 1 });
+  });
+  test("no history = unknown", () => {
+    assert.deepEqual(restoreAlertState([]), { confirmed: null, consecutiveDown: 0 });
+  });
+  test("stored 4xx counts as up", () => {
+    assert.deepEqual(restoreAlertState([log("down", 404)]), { confirmed: "up", consecutiveDown: 0 });
   });
 });

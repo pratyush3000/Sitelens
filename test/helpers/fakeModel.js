@@ -68,6 +68,28 @@ export function createFakeModel(initialDocs = []) {
     calls.push({ op: "findOne", filter });
     return new FakeQuery(store.filter(d => matches(d, filter)), true);
   };
+  Model.create = async data => {
+    calls.push({ op: "create", data });
+    if (Model.failCreate) throw new Error("simulated create failure");
+    const doc = { _id: data._id ?? `id${store.length + 1}_${Math.random().toString(36).slice(2, 8)}`, ...data };
+    store.push(doc);
+    return doc;
+  };
+  Model.exists = async (filter = {}) => {
+    calls.push({ op: "exists", filter });
+    const doc = store.find(d => matches(d, filter));
+    return doc ? { _id: doc._id } : null;
+  };
+  Model.distinct = async field => {
+    calls.push({ op: "distinct", field });
+    const seen = new Map();
+    for (const d of store) if (d[field] !== undefined) seen.set(String(d[field]), d[field]);
+    return [...seen.values()];
+  };
+  Model.findById = id => {
+    calls.push({ op: "findById", id });
+    return new FakeQuery(store.filter(d => same(d._id, id)), true);
+  };
   Model.deleteMany = async (filter = {}) => {
     calls.push({ op: "deleteMany", filter });
     let deletedCount = 0;

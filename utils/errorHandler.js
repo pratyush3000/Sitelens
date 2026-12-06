@@ -23,6 +23,12 @@ export function logError(error, context = {}, severity = ERROR_LEVELS.MEDIUM) {
     type: error.constructor.name
   };
 
+  // The worker sets ERROR_LOG_TO_FILE=false: rewriting the JSON file synchronously blocks the event loop
+  if (process.env.ERROR_LOG_TO_FILE === "false") {
+    console.error(`❌ [${severity.toUpperCase()}] ${error.message}`, context);
+    return;
+  }
+
   try {
     let existing = [];
     if (fs.existsSync(ERROR_LOG_FILE)) {

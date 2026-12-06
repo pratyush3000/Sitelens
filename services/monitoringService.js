@@ -1,4 +1,4 @@
-import { buildUrlCandidates } from "../utils/monitorLogic.js";
+import { buildUrlCandidates, normalizeUrl } from "../utils/monitorLogic.js";
 import { escapeRegex } from "../utils/security.js";
 import { calculateStatsBySite, computeSiteReport, resolveReportRange } from "../utils/metrics.js";
 
@@ -83,6 +83,24 @@ export function createMonitoringService({ Log, Site, slowThreshold = 2000 }) {
         timestamp: payload.timestamp ? new Date(payload.timestamp) : new Date()
       });
       await entry.save();
+    },
+
+    // Register a site for this user. Monitoring picks it up on the next site-list refresh (no immediate check here).
+    async addSite(rawUrl, userId) {
+      if (!rawUrl || typeof rawUrl !== "string") return { success: false, message: "Invalid URL" };
+      if (!userId) return { success: false, message: "User ID required" };
+      const url = normalizeUrl(rawUrl);
+      if (!url) return { success: false, message: "Invalid URL format" };
+
+      const exists = await Site.findOne({ website: url, userId }).lean();
+      if (!exists) {
+        try {
+          await Site.create({ website: url, userId });
+        } catch (err) {
+          if (err?.code !== 11000) throw err; // a concurrent request already added it
+        }
+      }
+      return { success: true, message: "Monitoring started", url };
     },
 
     // Remove a site and its logs for this user only. Returns the URL variants that were tried.
