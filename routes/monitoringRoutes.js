@@ -1,4 +1,5 @@
 import PDFDocument from "pdfkit";
+import { formatDuration } from "../utils/metrics.js";
 
 // Website monitoring routes. Every route requires a valid JWT and reads/writes only req.userId's data.
 export function registerMonitoringRoutes(app, { service, authenticateToken, addSite, removeSite, logError, ERROR_LEVELS }) {
@@ -51,8 +52,9 @@ export function registerMonitoringRoutes(app, { service, authenticateToken, addS
       const { url } = req.body;
       if (!url) return res.status(400).json({ success: false, message: "URL is required" });
 
-      const { candidates, ...result } = await removeSite(url, req.userId);
-      res.json(result);
+      const { candidates, notFound, ...result } = await removeSite(url, req.userId);
+      const status = result.success ? 200 : notFound ? 404 : 400;
+      res.status(status).json(result);
     } catch (err) {
       log(err, { operation: "removeSite" });
       res.status(500).json({ success: false, message: "Failed to remove site" });
@@ -63,8 +65,8 @@ export function registerMonitoringRoutes(app, { service, authenticateToken, addS
   app.get("/api/incidents/:site", authenticateToken, async (req, res) => {
     try {
       const site = decodeURIComponent(req.params.site);
-      const incidents = await service.getIncidents(req.userId, site);
-      res.json({ success: true, incidents, site });
+      const result = await service.getIncidents(req.userId, site, req.query.range);
+      res.json({ success: true, site, ...result });
     } catch (err) {
       console.error("Incidents error:", err.message);
       res.status(500).json({ success: false, message: "Failed to fetch incidents" });
@@ -89,7 +91,10 @@ export function registerMonitoringRoutes(app, { service, authenticateToken, addS
       const now = new Date();
       const report = await service.getReport(req.userId, site, req.query.range, now);
       const { range: rangeLabel, timeframeLabel, uptime, avgResponseTime, minResponseTime, maxResponseTime,
-        totalIncidents, totalDowntime, slowRequests, serverErrors, summary } = report;
+        totalIncidents, slowRequests, serverErrors, summary, coverageLabel, hasData, upMs, totalDowntimeMs, unknownMs,
+        monitoringGapLabel } = report;
+      const ms = v => (typeof v === "number" ? `${v}ms` : "—"); // no successful checks -> no response time
+      const dur = v => (hasData ? formatDuration(v) ?? "—" : "—");
 
       // Set response headers for PDF download (filename restricted to safe characters)
       const safeName = site.replace(/^https?:\/\//i, "").replace(/[^a-z0-9.-]+/gi, "_").slice(0, 100) || "site";
@@ -108,6 +113,8 @@ export function registerMonitoringRoutes(app, { service, authenticateToken, addS
       // Metadata
       doc.fontSize(10).fillColor('#666');
       doc.text(`Timeframe: ${timeframeLabel.toUpperCase()} | Generated: ${now.toLocaleString()}`);
+      if (coverageLabel) doc.text(coverageLabel);
+      if (monitoringGapLabel) doc.text(monitoringGapLabel);
       doc.moveDown(1);
 
       // Summary
@@ -121,12 +128,14 @@ export function registerMonitoringRoutes(app, { service, authenticateToken, addS
 
       const stats = [
         ['Metric', 'Value'],
-        ['Uptime', `${uptime.toFixed(2)}%`],
-        ['Avg Response Time', `${avgResponseTime}ms`],
-        ['Min Response Time', `${minResponseTime}ms`],
-        ['Max Response Time', `${maxResponseTime}ms`],
+        ['Uptime (observed time)', typeof uptime === "number" ? `${uptime.toFixed(2)}%` : hasData ? "Unknown" : "No data"],
+        ['Up', dur(upMs)],
+        ['Down (observed)', dur(totalDowntimeMs)],
+        ['Unknown (no checks)', dur(unknownMs)],
+        ['Avg Response Time', ms(avgResponseTime)],
+        ['Min Response Time', ms(minResponseTime)],
+        ['Max Response Time', ms(maxResponseTime)],
         ['Total Incidents', `${totalIncidents}`],
-        ['Total Downtime', `${totalDowntime} min`],
         ['Slow Requests (>2s)', `${slowRequests}`],
         ['Server Errors (5xx)', `${serverErrors}`]
       ];

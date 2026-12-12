@@ -1,52 +1,43 @@
 // Pure monitoring helpers (no DB / network) so they can be unit tested
 
 // ------------------ URL normalizer ------------------
+// Only the scheme and hostname are case-insensitive, so only they are lowercased. The port, the path (case
+// preserved) and the query string are kept exactly, because they select a different page/server.
+// Dropped: the #fragment (never sent to the server), default ports (:443 for https, :80 for http, same URL) and any
+// user:password@ part (credentials must not be stored in the site list).
 export function normalizeUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return null;
-  let url = rawUrl.trim().toLowerCase();
+  let url = rawUrl.trim();
+  if (!url) return null;
 
   // add https:// if missing
   if (!/^https?:\/\//i.test(url)) url = "https://" + url;
 
   try {
-    const parsed = new URL(url);
-
-    // remove trailing slash from pathname (only if it's just "/")
-    if (parsed.pathname === "/") parsed.pathname = "";
-
-    // rebuild clean URL: protocol + hostname + pathname only (drop query/hash)
-    return `${parsed.protocol}//${parsed.hostname}${parsed.pathname}`;
+    const parsed = new URL(url); // lowercases scheme + hostname, drops default ports, percent-encodes spaces in paths
+    if (!parsed.hostname) return null;
+    // A bare host keeps its root "/" (WHATWG URL always serializes an empty path as "/")
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
   } catch {
     return null; // invalid URL
   }
 }
 
-// Build multiple URL variants to avoid trailing-slash / protocol mismatch when removing a site
-export function buildUrlCandidates(input) {
-  const variants = new Set();
-  const trimmed = (typeof input === "string" ? input : "").trim();
-  if (trimmed) variants.add(trimmed);
-
-  let normalized = trimmed;
-  if (normalized && !/^https?:\/\//i.test(normalized)) normalized = "https://" + normalized;
-
-  try {
-    const u = new URL(normalized);
-    const origin = u.origin;
-    const pathname = u.pathname || "/";
-    const noTrailingSlash = (origin + pathname).replace(/\/+$/, "");
-    const withTrailingSlash = noTrailingSlash + "/";
-
-    variants.add(normalized);
-    variants.add(u.href.replace(/\/+$/, ""));
-    variants.add(origin);
-    variants.add(noTrailingSlash);
-    variants.add(withTrailingSlash);
-  } catch {
-    // if URL parsing fails, we still try with the raw trimmed string
-  }
-
-  return Array.from(variants).filter(Boolean);
+// The stored forms of exactly ONE URL, used to delete a site. Never a hostname/prefix/pattern match:
+//   - the string as sent (the dashboard sends the stored value back unchanged, so older rows still match),
+//   - its normalized form (what addSite stores today),
+//   - for a root URL only, the same URL without the "/" ("https://example.com" is the same address as
+//     "https://example.com/"; older versions stored root URLs that way).
+// Different ports, paths (case-sensitive), or query strings are different URLs and are never included.
+export function exactUrlForms(input) {
+  if (typeof input !== "string") return [];
+  const trimmed = input.trim();
+  const canonical = normalizeUrl(trimmed);
+  if (!canonical) return [];
+  const forms = new Set([trimmed, canonical]);
+  const u = new URL(canonical);
+  if (u.pathname === "/" && !u.search) forms.add(`${u.protocol}//${u.host}`);
+  return [...forms];
 }
 
 // ------------------ HTTP result classification ------------------

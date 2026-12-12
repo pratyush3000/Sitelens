@@ -119,6 +119,21 @@ describe("per-user daily reports", () => {
     assert.ok(sent.every(m => m.to !== undefined && !/carol/.test(m.html)));
   });
 
+  test("uses the dashboard's definitions: monitored period, successful-only response time, no data", async () => {
+    const { notifier, sent } = setup();
+    await notifier.runDailyReports(DUE);
+    const bob = sent.find(m => m.to === "bob@example.test");
+    // bob-api: one HTTP 500 check 20 minutes ago -> 0% over the 20 minutes it was monitored, no successful checks
+    const api = bob.html.split("bob-api.test/")[1];
+    assert.match(api, /Monitored for 20 min of the last 24 hours/);
+    assert.match(api, /Uptime: 0\.00% of the observed time/);
+    // a single check 20 minutes ago vouches for 60 s; the remaining 19 minutes had no checks
+    assert.match(api, /Up 0 s \/ Down 1 min \/ Unknown \(no checks\) 19 min/);
+    assert.match(api, /No checks for 19 min \(monitoring gap, state unknown\)/);
+    assert.match(api, /Avg Response: — \(no successful checks\)/);
+    assert.match(bob.html.split("bob-api.test/")[0], /Avg Response: 300 ms/);
+  });
+
   test("does not send twice on the next run or after a restart (new notifier, same collection)", async () => {
     const shared = createDailyReportStore();
     const first = setup({ dailyReport: shared });

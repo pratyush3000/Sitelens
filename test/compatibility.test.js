@@ -3,7 +3,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
 import Log from "../models/Log.js";
-import { calculateSiteStats, computeSiteReport } from "../utils/metrics.js";
+import { computeSiteStatsFromLogs } from "../utils/metrics.js";
 import { alertStateFromLog, getAlertTransition } from "../utils/monitorLogic.js";
 import { createRateLimiter } from "../utils/rateLimit.js";
 import { runMiddleware } from "./helpers/fakeModel.js";
@@ -26,17 +26,19 @@ describe("logs without errorType (stored before the schema fix)", () => {
   const legacy404 = min => ({ timestamp: at(min), messagetype: "down", success: false, statusCode: 404, responseTime: 90 });
 
   test("a 4xx identified only by statusCode counts as available, not downtime", () => {
-    const s = calculateSiteStats([legacy404(1), legacy404(2)]);
+    const s = computeSiteStatsFromLogs([legacy404(1), legacy404(2)], { windowStart: at(0), now: at(2) });
     assert.equal(s.uptimePercent, "100.00");
     assert.equal(s.downtimeEvents, 0);
     assert.equal(s.clientErrors, 2);
   });
 
   test("a 4xx identified only by statusCode neither starts nor prolongs an outage", () => {
-    const r = computeSiteReport([legacy404(10), { timestamp: at(20), messagetype: "down", success: false, responseTime: 9000 }, legacy404(30)],
-      { site: "x", range: "24h", startTime: at(0), now: at(60), timeframeLabel: "t" });
+    // checks 10 minutes apart: a 15-minute grace period keeps the whole stretch observed (no monitoring gap)
+    const r = computeSiteStatsFromLogs([legacy404(10), { timestamp: at(20), messagetype: "down", success: false, responseTime: 9000 }, legacy404(30)],
+      { windowStart: at(0), now: at(60), gapThresholdMs: 30 * 60_000 });
     assert.equal(r.totalIncidents, 1);
     assert.equal(r.totalDowntime, 10);
+    assert.equal(r.unknownMs, 0);
   });
 
   test("restoring alert state from a statusCode-only 4xx log gives 'up' (no false recovery email)", () => {

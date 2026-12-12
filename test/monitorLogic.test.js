@@ -1,7 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeUrl, buildUrlCandidates, classifyCheckResult, alertStateFromLog, getAlertTransition, advanceAlertState, restoreAlertState } from "../utils/monitorLogic.js";
+import { normalizeUrl, exactUrlForms, classifyCheckResult, alertStateFromLog, getAlertTransition, advanceAlertState, restoreAlertState } from "../utils/monitorLogic.js";
 
 describe("HTTP status classification", () => {
   const cases = [
@@ -53,27 +53,72 @@ describe("HTTP status classification", () => {
 
 describe("URL normalization", () => {
   // A bare host keeps its root "/" (WHATWG URL always serializes an empty path as "/"); stored sites use this form
+  // Only scheme + hostname are lowercased; port, path case and query are kept; fragment, default ports and credentials dropped
   const cases = [
     ["example.com", "https://example.com/"],
     ["  Example.COM/  ", "https://example.com/"],
     ["http://example.com/", "http://example.com/"],
-    ["https://example.com/path?q=1#top", "https://example.com/path"],
-    ["https://sub.example.com/a/b", "https://sub.example.com/a/b"]
+    ["HTTPS://WWW.Example.COM/", "https://www.example.com/"],
+    ["https://sub.example.com/a/b", "https://sub.example.com/a/b"],
+    // ports
+    ["http://127.0.0.1:61681/status/503", "http://127.0.0.1:61681/status/503"],
+    ["example.com:8443", "https://example.com:8443/"],
+    ["https://Example.com:8443/Health", "https://example.com:8443/Health"],
+    ["https://example.com:443/x", "https://example.com/x"], // default port is the same URL
+    ["http://example.com:80/x", "http://example.com/x"],
+    ["http://example.com:443/x", "http://example.com:443/x"], // not the default for http: kept
+    ["http://[::1]:3000/ok", "http://[::1]:3000/ok"],
+    // path casing
+    ["https://example.com/Status/Health", "https://example.com/Status/Health"],
+    ["https://EXAMPLE.com/API/V1/Ping", "https://example.com/API/V1/Ping"],
+    ["https://example.com/a/", "https://example.com/a/"], // trailing slash on a path is kept
+    // query parameters
+    ["https://example.com/path?q=1#top", "https://example.com/path?q=1"],
+    ["https://example.com/?Token=AbC&x=1", "https://example.com/?Token=AbC&x=1"],
+    ["https://example.com/search?q=Hello%20World", "https://example.com/search?q=Hello%20World"],
+    ["https://example.com:8080/Path?Key=Val", "https://example.com:8080/Path?Key=Val"],
+    // fragments and credentials are not stored
+    ["https://example.com/page#Section", "https://example.com/page"],
+    ["https://user:secret@example.com/x", "https://example.com/x"]
   ];
   for (const [input, expected] of cases) {
     test(`${JSON.stringify(input)} → ${expected}`, () => assert.equal(normalizeUrl(input), expected));
   }
 
+  test("is idempotent (normalizing a stored URL does not change it)", () => {
+    for (const [, expected] of cases) assert.equal(normalizeUrl(expected), expected);
+  });
+
+  test("different ports, path casing or queries stay different sites", () => {
+    const urls = ["https://a.com/x", "https://a.com:8443/x", "https://a.com/X", "https://a.com/x?id=1", "https://a.com/x?id=2"];
+    assert.equal(new Set(urls.map(normalizeUrl)).size, urls.length);
+  });
+
   test("rejects invalid input", () => {
-    for (const bad of ["", "   ", null, undefined, 42, { $ne: null }, "https://exa mple.com"]) {
+    for (const bad of ["", "   ", null, undefined, 42, { $ne: null }, "https://exa mple.com", "http://", "https://:8080/"]) {
       assert.equal(normalizeUrl(bad), null, String(bad));
     }
   });
 
-  test("removal candidates cover slash and protocol variants", () => {
-    const c = buildUrlCandidates("example.com/");
-    for (const v of ["https://example.com", "https://example.com/"]) assert.ok(c.includes(v), v);
-    assert.deepEqual(buildUrlCandidates({ $ne: null }), []);
+  test("removal forms: one URL only (raw, normalized, and the slash-less root form)", () => {
+    assert.deepEqual(exactUrlForms("example.com/").sort(), ["example.com/", "https://example.com", "https://example.com/"].sort());
+    assert.deepEqual(exactUrlForms("https://example.com").sort(), ["https://example.com", "https://example.com/"].sort());
+    assert.deepEqual(exactUrlForms({ $ne: null }), []);
+    assert.deepEqual(exactUrlForms("   "), []);
+    assert.deepEqual(exactUrlForms("https://exa mple.com"), []);
+  });
+
+  test("removal forms never widen to other ports, paths, path case, queries or the bare host", () => {
+    const forms = exactUrlForms("Example.com:8443/Health?Key=1");
+    assert.deepEqual(forms.sort(), ["Example.com:8443/Health?Key=1", "https://example.com:8443/Health?Key=1"].sort());
+    for (const other of ["https://example.com", "https://example.com/", "https://example.com:8443", "https://example.com:8443/",
+      "https://example.com:8443/Health", "https://example.com:8443/health?Key=1", "https://example.com/Health?Key=1"]) {
+      assert.equal(forms.includes(other), false, other);
+    }
+    const path = exactUrlForms("https://example.com/blog");
+    assert.deepEqual(path, ["https://example.com/blog"], "a path URL has exactly one form");
+    assert.deepEqual(exactUrlForms("http://127.0.0.1:61681/status/503"), ["http://127.0.0.1:61681/status/503"]);
+    assert.equal(exactUrlForms("https://example.com/?a=1").includes("https://example.com"), false, "root with a query is not the root");
   });
 });
 

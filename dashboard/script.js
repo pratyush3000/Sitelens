@@ -209,27 +209,52 @@ function statusClass(r){
 function renderOverview(statsObj){
   const sites = Object.keys(statsObj);
   $("totalSites").innerText = sites.length;
-  let avgUptime = 0, avgLatency = 0, slowCount=0, count = 0;
+  // Averages only over sites that have data (a site with no successful checks has no response time)
+  let uptimeSum = 0, uptimeCount = 0, latencySum = 0, latencyCount = 0, slowCount = 0;
   sites.forEach(site=>{
     const s = statsObj[site];
-    if(s.uptimePercent) avgUptime += parseFloat(s.uptimePercent);
-    if(s.averageResponseTime) avgLatency += parseFloat(s.averageResponseTime);
+    if (s.uptimePercent !== null && s.uptimePercent !== undefined) { uptimeSum += parseFloat(s.uptimePercent); uptimeCount++; }
+    if (typeof s.averageResponseTime === "number") { latencySum += s.averageResponseTime; latencyCount++; }
     slowCount += (s.slowRequests || 0);
-    count++;
   });
-  $("overallUptime").innerText = count? (avgUptime/count).toFixed(2) + "%" : "—";
-  $("avgLatency").innerText = count? Math.round(avgLatency/count) + " ms" : "—";
+  $("overallUptime").innerText = uptimeCount ? (uptimeSum/uptimeCount).toFixed(2) + "%" : "—";
+  $("avgLatency").innerText = latencyCount ? Math.round(latencySum/latencyCount) + " ms" : "—";
   $("slowCount").innerText = slowCount;
+}
+
+// "123 ms", or "—" when there were no successful checks
+function fmtMs(v){ return typeof v === "number" ? `${v} ms` : "—"; }
+// Uptime is measured over observed time only; checks that never gave a known state → "Unknown"
+function fmtUptime(s){
+  if (s.uptimePercent !== null && s.uptimePercent !== undefined) return `${s.uptimePercent}%`;
+  return s.hasData ? "Unknown" : "No data";
+}
+// "45 s", "3 min", "2 h 5 min", "3 days 4 h" (same format as the server)
+function fmtDur(ms){
+  if (typeof ms !== "number" || ms < 0) return "—";
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec} s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 48) return min % 60 ? `${h} h ${min % 60} min` : `${h} h`;
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${d} days ${h % 24} h` : `${d} days`;
+}
+// Up / down / unknown (no checks) time of the monitored period
+function fmtBreakdown(s){
+  if (!s.hasData) return "—";
+  return `${fmtDur(s.upMs)} / ${fmtDur(s.downMs)} / ${fmtDur(s.unknownMs)}`;
 }
 
 function makeCard(site, s){
   const card = document.createElement("div");
 
-  // Determine status based on uptime
+  // Determine status based on uptime (0% is down, not "unknown"; no data is neutral)
   let status = "status-up";
-  const uptime = parseFloat(s.uptimePercent) || 100;
-  if (uptime < 95) status = "status-warn";
-  if (uptime < 90) status = "status-down";
+  const uptime = s.uptimePercent !== null && s.uptimePercent !== undefined ? parseFloat(s.uptimePercent) : null;
+  if (uptime !== null && uptime < 95) status = "status-warn";
+  if (uptime !== null && uptime < 90) status = "status-down";
 
   card.className = `card ${status}`;
   card.dataset.site = site;
@@ -241,8 +266,14 @@ function makeCard(site, s){
 
   const row1 = document.createElement("div");
   row1.className = "row";
-  row1.innerHTML = `<div class="metric">Uptime</div><div class="value">${s.uptimePercent ?? "—"}%</div>`;
+  row1.innerHTML = `<div class="metric">Uptime (24h)</div><div class="value">${esc(fmtUptime(s))}</div>`;
   card.appendChild(row1);
+
+  const rowGap = document.createElement("div");
+  rowGap.className = "row";
+  rowGap.innerHTML = `<div class="metric">Up / Down / Unknown</div><div class="value">${esc(fmtBreakdown(s))}</div>`;
+  if (s.monitoringGapLabel) rowGap.title = s.monitoringGapLabel;
+  card.appendChild(rowGap);
 
   const row2 = document.createElement("div");
   row2.className = "row";
@@ -323,13 +354,16 @@ async function showDrawer(site){
 
     content.innerHTML = `
       <div class="drawer-stats-grid">
-        <div class="drawer-stat"><div class="drawer-stat-label">Uptime</div><div class="drawer-stat-value">${s.uptimePercent ?? '—'}%</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">Avg Response</div><div class="drawer-stat-value">${s.averageResponseTime ?? '—'} ms</div></div>
+        <div class="drawer-stat"><div class="drawer-stat-label">Uptime (24h)</div><div class="drawer-stat-value">${esc(fmtUptime(s))}</div></div>
+        <div class="drawer-stat"><div class="drawer-stat-label">Avg Response</div><div class="drawer-stat-value">${fmtMs(s.averageResponseTime)}</div></div>
         <div class="drawer-stat"><div class="drawer-stat-label">DNS Time</div><div class="drawer-stat-value">${s.avgDnsTime ?? '—'} ms</div></div>
         <div class="drawer-stat"><div class="drawer-stat-label">SSL</div><div class="drawer-stat-value">${sslWarning}</div></div>
         <div class="drawer-stat"><div class="drawer-stat-label">Min / Max</div><div class="drawer-stat-value">${s.minResponseTime ?? '—'} / ${s.maxResponseTime ?? '—'} ms</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">Server Errors</div><div class="drawer-stat-value">${s.serverErrors || 0}</div></div>
+        <div class="drawer-stat"><div class="drawer-stat-label">Server Errors (24h)</div><div class="drawer-stat-value">${s.serverErrors || 0}</div></div>
+        <div class="drawer-stat"><div class="drawer-stat-label">Up / Down / Unknown (24h)</div><div class="drawer-stat-value">${esc(fmtBreakdown(s))}</div></div>
       </div>
+      ${s.coverageLabel ? `<div class="padded small">ℹ️ ${esc(s.coverageLabel)}</div>` : ""}
+      ${s.monitoringGapLabel ? `<div class="padded small">⚠️ ${esc(s.monitoringGapLabel)}. Uptime is measured over the time with checks only.</div>` : ""}
 
       <!-- Report Section -->
       <div class="report-section" style="margin-top: 24px; padding-top: 20px; border-top: 1px solid #e0e0e0;">
@@ -454,27 +488,33 @@ window.loadSiteReport = async function(site, range) {
     summaryDiv.innerHTML = `
       <div style="background: #f9f9f9; padding: 12px; border-radius: 6px; margin-bottom: 12px;">
         <p style="margin: 0; font-size: 0.95em; line-height: 1.5; color: #1a1a1a;">${esc(data.summary)}</p>
+        ${data.coverageLabel ? `<p style="margin: 6px 0 0; font-size: 0.85em; color: #555;">ℹ️ ${esc(data.coverageLabel)}</p>` : ""}
+        ${data.monitoringGapLabel ? `<p style="margin: 6px 0 0; font-size: 0.85em; color: #555;">⚠️ ${esc(data.monitoringGapLabel)}</p>` : ""}
       </div>
       <div class="drawer-stats-grid">
         <div class="drawer-stat">
           <div class="drawer-stat-label">Uptime</div>
-          <div class="drawer-stat-value">${data.uptime.toFixed(2)}%</div>
+          <div class="drawer-stat-value">${typeof data.uptime === "number" ? data.uptime.toFixed(2) + "%" : data.hasData ? "Unknown" : "No data"}</div>
         </div>
         <div class="drawer-stat">
           <div class="drawer-stat-label">Avg Response</div>
-          <div class="drawer-stat-value">${data.avgResponseTime}ms</div>
+          <div class="drawer-stat-value">${fmtMs(data.avgResponseTime)}</div>
         </div>
         <div class="drawer-stat">
           <div class="drawer-stat-label">Min / Max</div>
-          <div class="drawer-stat-value">${data.minResponseTime} / ${data.maxResponseTime}ms</div>
+          <div class="drawer-stat-value">${data.minResponseTime ?? "—"} / ${data.maxResponseTime ?? "—"} ms</div>
         </div>
         <div class="drawer-stat">
           <div class="drawer-stat-label">Incidents</div>
           <div class="drawer-stat-value">${data.totalIncidents}</div>
         </div>
         <div class="drawer-stat">
-          <div class="drawer-stat-label">Downtime</div>
-          <div class="drawer-stat-value">${data.totalDowntime}min</div>
+          <div class="drawer-stat-label">Downtime (observed)</div>
+          <div class="drawer-stat-value">${esc(data.hasData ? fmtDur(data.totalDowntimeMs) : "—")}</div>
+        </div>
+        <div class="drawer-stat">
+          <div class="drawer-stat-label">Unknown (no checks)</div>
+          <div class="drawer-stat-value">${esc(data.hasData ? fmtDur(data.unknownMs) : "—")}</div>
         </div>
         <div class="drawer-stat">
           <div class="drawer-stat-label">Slow Requests</div>
@@ -545,34 +585,43 @@ async function loadIncidents(site) {
       return;
     }
 
+    const period = data.timeframeLabel || "last 24 hours";
+    const note = (data.coverageLabel ? `<div class="padded small">ℹ️ ${esc(data.coverageLabel)}</div>` : "")
+      + (data.monitoringGapLabel ? `<div class="padded small">⚠️ ${esc(data.monitoringGapLabel)}</div>` : "");
+
     if (data.incidents.length === 0) {
       container.innerHTML = `
         <div class="incident-empty">
-          ✅ No incidents recorded — site has been healthy!
-        </div>`;
+          ✅ No outages in the ${esc(period)}.
+        </div>${note}`;
       return;
     }
 
-    container.innerHTML = data.incidents.map(inc => {
-      const time = new Date(inc.timestamp).toLocaleString();
-      const isDown = inc.errorType === "down" || inc.rating === "critical";
-      const icon = isDown ? "🔴" : "🟡";
-      const typeLabel = inc.errorType === "blocked" ? "Blocked"
-        : inc.errorType === "timeout" ? "Timeout"
-        : inc.errorType === "server_error" ? "Server Error"
-        : inc.errorType === "client_error" ? "Page Error (4xx)"
-        : "Down";
+    // One entry per outage: consecutive failed checks are grouped (same rules as uptime and the report)
+    const header = `<div class="padded small">${data.totalIncidents} outage${data.totalIncidents === 1 ? "" : "s"} in the ${esc(period)}${data.incidents.length < data.totalIncidents ? ` (newest ${data.incidents.length} shown)` : ""}</div>`;
+    container.innerHTML = note + header + data.incidents.map(inc => {
+      const started = inc.startedBeforeWindow
+        ? `before the ${esc(period)}`
+        : new Date(inc.startedAt).toLocaleString();
+      const status = inc.ongoing
+        ? `<span class="incident-detail">🔴 Ongoing for ${esc(inc.duration || "—")}</span>`
+        : `<span class="incident-detail">✅ Recovered ${esc(new Date(inc.recoveredAt).toLocaleString())} after ${esc(inc.duration || "—")}</span>`;
+      const checks = inc.failedChecks
+        ? `<span class="incident-detail">🔁 ${inc.failedChecks} failed check${inc.failedChecks === 1 ? "" : "s"} in this period</span>`
+        : "";
+      const typeLabel = typeof inc.lastStatusCode === "number" ? `Server Error (HTTP ${inc.lastStatusCode})` : "Down";
 
       return `
-        <div class="incident-item ${isDown ? "incident-critical" : "incident-warn"}">
+        <div class="incident-item ${inc.ongoing ? "incident-critical" : "incident-warn"}">
           <div class="incident-header">
-            <span class="incident-icon">${icon}</span>
-            <span class="incident-type">${typeLabel}</span>
-            <span class="incident-time">${time}</span>
+            <span class="incident-icon">${inc.ongoing ? "🔴" : "🟡"}</span>
+            <span class="incident-type">${esc(typeLabel)}</span>
+            <span class="incident-time">Started ${started}</span>
           </div>
           <div class="incident-details">
-            ${inc.duration ? `<span class="incident-detail">⏱️ Duration: ${esc(inc.duration)}</span>` : `<span class="incident-detail">⏱️ Still recovering or unknown</span>`}
-            ${inc.responseTime ? `<span class="incident-detail">📡 Response: ${esc(inc.responseTime)}ms</span>` : ""}
+            ${status}
+            ${checks}
+            ${inc.gapLabel ? `<span class="incident-detail">⚠️ ${esc(inc.gapLabel)}</span>` : ""}
             ${inc.error ? `<span class="incident-detail error-msg">❌ ${esc(String(inc.error).substring(0, 80))}</span>` : ""}
           </div>
         </div>

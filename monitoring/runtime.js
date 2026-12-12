@@ -59,6 +59,7 @@ export function createMonitoringRuntime({
     reportHour: config.reportHour,
     reportMinute: config.reportMinute,
     slowThreshold: config.slowThreshold,
+    checkIntervalMs: config.interval,
     log,
     ...(createTransport && { createTransport }),
     ...(makePdf && { makePdf }),

@@ -158,6 +158,18 @@ cannot change their own password in the app yet; use `--reset-password` if they 
 - `REPORT_EMAIL` no longer receives a report that covers every user's sites. It is still a required variable.
 - The monitor no longer writes `reports/*.pdf`, `daily_report_chart.png` or `backup_stats_*.json` to disk.
   PDFs and charts are generated in memory.
+- **Monitoring gaps are Unknown time.** A check vouches for the site's state for 3 check intervals (at least 60 s,
+  so 60 s at the default 20 s interval). Longer stretches without checks (worker stopped, service asleep,
+  database unreachable) count as Unknown, not up or down. Uptime % = up ÷ (up + down), the observed time only.
+  `/stats` and the report also return `upMs`, `downMs`, `unknownMs`, `upPercent`, `downPercent`,
+  `unknownPercent` and `monitoringGapLabel`. Incidents gain `downMs`, `gapMs` and `gapLabel`.
+  `totalDowntimeMs` is now *observed* downtime, so it can be lower than an incident's start-to-recovery
+  duration. `uptime` is `null` when a site has checks but none with a known state (only timeouts).
+- **Site removal is exact.** `POST /api/remove-site` deletes only the caller's site whose stored URL equals the
+  given URL. The match accepts the URL as sent, its normalized form, and, for a root URL only, the old
+  slash-less form. Another port, path, path case or query is a different site and is never deleted. There is no
+  more hostname fallback. When nothing matches, the response is `404 { success: false, removedSite: false }`
+  (previously `200 { success: true }`). An invalid URL returns `400`.
 
 ## Capacity and cost
 

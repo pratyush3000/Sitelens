@@ -1,78 +1,52 @@
-import { buildUrlCandidates, normalizeUrl } from "../utils/monitorLogic.js";
-import { escapeRegex } from "../utils/security.js";
-import { calculateStatsBySite, computeSiteReport, resolveReportRange } from "../utils/metrics.js";
-
-const MAX_STATS_LOGS = 5000;
+import { exactUrlForms, normalizeUrl } from "../utils/monitorLogic.js";
+import { buildSiteReport, resolveReportRange, gapThresholdFor } from "../utils/metrics.js";
+import { createSiteStatsReader } from "../utils/siteStatsQuery.js";
 
 // All queries are scoped to the requesting user's id. Models are injected so tests can use fakes.
-export function createMonitoringService({ Log, Site, slowThreshold = 2000 }) {
+// Dashboard cards, the details panel, the incident timeline and the report all use the same reader, so they share
+// one window (default: last 24 hours) and one set of rules (see utils/metrics.js).
+// checkIntervalMs: the monitoring check interval; sets how long one check vouches for a site (see gapThresholdFor)
+export function createMonitoringService({ Log, Site, slowThreshold = 2000, checkIntervalMs = 20000 }) {
+  const reader = createSiteStatsReader({ Log, slowThreshold, gapThresholdMs: gapThresholdFor(checkIntervalMs) });
+
+  // Final stats for one of the user's sites over one window (24h, 7d or 30d)
+  async function siteStats(userId, site, rangeParam, now) {
+    const { range, startTime, timeframeLabel } = resolveReportRange(rangeParam, now);
+    const stats = await reader.statsForSite({ userId, website: site, start: startTime, now, rangeLabel: timeframeLabel });
+    return { range, timeframeLabel, stats };
+  }
+
   return {
-    // Dashboard stats for the user's sites (most recent N logs)
-    async getStats(userId, requestedLimit) {
-      const limit = Math.min(Math.max(parseInt(requestedLimit) || 1000, 1), MAX_STATS_LOGS);
-      const logs = await Log.find({ userId })
-        .sort({ timestamp: -1 })
-        .limit(limit)
-        .lean();
-      return calculateStatsBySite(logs, { slowThreshold });
+    // Dashboard stats for every site of the user over the last 24 hours (the previous `limit` parameter is ignored:
+    // there is no longer a shared cap on the number of checks). Sites with no checks yet are included as "no data".
+    async getStats(userId, _ignoredLimit, now = new Date()) {
+      const { startTime, timeframeLabel } = resolveReportRange("24h", now);
+      const sites = await Site.find({ userId }).lean();
+      const websites = sites.filter(s => String(s.userId) === String(userId)).map(s => s.website);
+      const all = await reader.statsForUser({ userId, websites, start: startTime, now, rangeLabel: timeframeLabel });
+      for (const s of Object.values(all)) delete s.incidents; // the timeline has its own endpoint
+      return all;
     },
 
     // Timeframe report for one of the user's sites
     async getReport(userId, site, rangeParam, now = new Date()) {
-      const { range, startTime, timeframeLabel } = resolveReportRange(rangeParam, now);
-      const logs = await Log.find({
-        userId,
-        website: site,
-        timestamp: { $gte: startTime, $lte: now }
-      }).sort({ timestamp: 1 }).lean();
-      return computeSiteReport(logs, { site, range, startTime, now, timeframeLabel, slowThreshold });
+      const { range, timeframeLabel, stats } = await siteStats(userId, site, rangeParam, now);
+      return buildSiteReport(stats, { site, range, timeframeLabel, now });
     },
 
-    // Last 10 incidents for one of the user's sites, with recovery duration
-    async getIncidents(userId, site) {
-      const incidents = await Log.find({
-        userId,
-        website: site,
-        messagetype: { $in: ["down", "warn"] }
-      })
-        .sort({ timestamp: -1 })
-        .limit(10)
-        .lean();
-
-      if (incidents.length === 0) return [];
-
-      const oldest = incidents[incidents.length - 1].timestamp;
-      const recoveries = await Log.find({
-        userId,
-        website: site,
-        messagetype: "up",
-        timestamp: { $gt: oldest }
-      })
-        .sort({ timestamp: 1 })
-        .lean();
-
-      return incidents.map(incident => {
-        const incidentTime = new Date(incident.timestamp);
-        // find next "up" log after this incident
-        const recovery = recoveries.find(log => new Date(log.timestamp) > incidentTime);
-
-        let duration = null;
-        if (recovery) {
-          const ms = new Date(recovery.timestamp) - incidentTime;
-          const minutes = Math.floor(ms / 60000);
-          const seconds = Math.floor((ms % 60000) / 1000);
-          duration = minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
-        }
-
-        return {
-          timestamp: incident.timestamp,
-          errorType: incident.errorType || incident.messagetype,
-          error: incident.error || "Unknown error",
-          responseTime: incident.responseTime,
-          rating: incident.rating,
-          duration
-        };
-      });
+    // Incidents (grouped outages, newest first) for one of the user's sites, same window and rules as the report
+    async getIncidents(userId, site, rangeParam = "24h", now = new Date()) {
+      const { range, timeframeLabel, stats } = await siteStats(userId, site, rangeParam, now);
+      return {
+        range,
+        timeframeLabel,
+        incidents: stats.incidents,
+        totalIncidents: stats.totalIncidents,
+        serverErrors: stats.serverErrors,
+        coverageLabel: stats.coverageLabel,
+        unknownMs: stats.unknownMs,
+        monitoringGapLabel: stats.monitoringGapLabel
+      };
     },
 
     // Store an externally collected log; the owner is always the authenticated user
@@ -103,7 +77,9 @@ export function createMonitoringService({ Log, Site, slowThreshold = 2000 }) {
       return { success: true, message: "Monitoring started", url };
     },
 
-    // Remove a site and its logs for this user only. Returns the URL variants that were tried.
+    // Remove ONE site and its logs, for this user only. Only the exact stored forms of the given URL are matched
+    // (see exactUrlForms): other sites on the same host — another port, path or query — are never touched.
+    // `notFound: true` when the user has no site and no logs at that exact URL (nothing is deleted).
     async removeSite(rawUrl, userId) {
       if (!rawUrl || typeof rawUrl !== "string") {
         return { success: false, message: "Invalid URL" };
@@ -112,39 +88,27 @@ export function createMonitoringService({ Log, Site, slowThreshold = 2000 }) {
         return { success: false, message: "User ID required" };
       }
 
-      const candidates = buildUrlCandidates(rawUrl);
+      const candidates = exactUrlForms(rawUrl);
       if (candidates.length === 0) {
         return { success: false, message: "Invalid URL" };
       }
 
       const deletedSiteResult = await Site.deleteMany({ website: { $in: candidates }, userId });
       const logResult = await Log.deleteMany({ website: { $in: candidates }, userId });
+      const removedSite = deletedSiteResult?.deletedCount > 0;
+      const removedLogs = logResult?.deletedCount || 0;
 
-      let removedSite = deletedSiteResult?.deletedCount > 0;
-      let removedLogs = logResult?.deletedCount || 0;
-
-      // Fallback: hostname match (covers stored URLs with paths or protocol differences), still scoped to this user
       if (!removedSite && removedLogs === 0) {
-        try {
-          const host = escapeRegex(new URL(candidates.find(c => /^https?:\/\//i.test(c)) || candidates[0]).hostname);
-          const hostRegex = new RegExp(`^https?://${host}(/.*)?$`, "i");
-          const hostDeletedSites = await Site.deleteMany({ website: { $regex: hostRegex }, userId });
-          const hostDeletedLogs = await Log.deleteMany({ website: { $regex: hostRegex }, userId });
-          removedSite = hostDeletedSites?.deletedCount > 0;
-          removedLogs += hostDeletedLogs?.deletedCount || 0;
-        } catch {
-          // ignore regex fallback errors
-        }
+        return {
+          success: false,
+          notFound: true,
+          message: "No monitored site with this exact URL was found in your account",
+          removedSite: false,
+          removedLogs: 0,
+          candidates
+        };
       }
-
-      return {
-        success: true,
-        message: "Monitoring stopped",
-        removedSite,
-        removedLogs,
-        note: removedSite || removedLogs > 0 ? undefined : "No matching site/logs; treated as removed",
-        candidates
-      };
+      return { success: true, message: "Monitoring stopped", removedSite, removedLogs, candidates };
     }
   };
 }

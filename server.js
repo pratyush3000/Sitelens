@@ -228,7 +228,12 @@ app.get("/health", async (req, res) => {
 
 // ==================== MONITORING & ADMIN ROUTES ====================
 // /collect, /stats, /api/add-site, /api/remove-site, /api/incidents/:site, /api/report/:site(/download)
-const monitoringService = createMonitoringService({ Log, Site, slowThreshold: MONITORING_CONFIG.slowThreshold });
+const monitoringService = createMonitoringService({
+  Log,
+  Site,
+  slowThreshold: MONITORING_CONFIG.slowThreshold,
+  checkIntervalMs: MONITORING_CONFIG.interval
+});
 registerMonitoringRoutes(app, {
   service: monitoringService,
   authenticateToken,

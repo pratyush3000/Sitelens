@@ -5,7 +5,8 @@ import PDFDocument from "pdfkit";
 
 import { escapeHtml } from "../utils/security.js";
 import { CircuitBreaker } from "../utils/errorHandler.js";
-import { calculateStatsBySite } from "../utils/metrics.js";
+import { createSiteStatsReader } from "../utils/siteStatsQuery.js";
+import { gapThresholdFor, formatDuration } from "../utils/metrics.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -77,8 +78,11 @@ export function buildReportBody(statsBySite, now) {
   for (const [site, s] of Object.entries(statsBySite)) {
     body += `${site}\n`;
     body += ` + Checks: ${s.totalChecks}\n`;
-    body += ` + Uptime: ${s.uptimePercent ?? "N/A"}%\n`;
-    body += ` + Avg Response: ${s.averageResponseTime ?? "N/A"} ms\n`;
+    if (s.coverageLabel) body += ` + ${s.coverageLabel}\n`;
+    body += ` + Uptime: ${s.uptimePercent != null ? `${s.uptimePercent}% of the observed time` : s.hasData ? "Unknown" : "No data"}\n`;
+    if (s.hasData) body += ` + Up ${formatDuration(s.upMs)} / Down ${formatDuration(s.downMs)} / Unknown (no checks) ${formatDuration(s.unknownMs)}\n`;
+    if (s.monitoringGapLabel) body += ` + ${s.monitoringGapLabel}\n`;
+    body += ` + Avg Response: ${s.averageResponseTime != null ? `${s.averageResponseTime} ms` : "— (no successful checks)"}\n`;
     body += ` + Downtime events: ${s.downtimeEvents}\n`;
     body += ` + Last Rating: ${s.lastRating || "N/A"}\n`;
     body += ` + SSL Expiry: ${s.sslExpiryDays ?? "N/A"} days\n\n`;
@@ -99,9 +103,11 @@ export function createNotifier({
   reportHour = 21,
   reportMinute = 13,
   slowThreshold = 2000,
+  checkIntervalMs = 20000,
   log = console
 }) {
   const breaker = new CircuitBreaker(3, 300000);
+  const statsReader = createSiteStatsReader({ Log, slowThreshold, gapThresholdMs: gapThresholdFor(checkIntervalMs) });
   let transporter = null;
   const getTransport = () =>
     (transporter ??= createTransport({ service: emailConfig.service, auth: { user: emailConfig.user, pass: emailConfig.pass } }));
@@ -183,14 +189,17 @@ export function createNotifier({
       }
       const sites = await Site.find({ userId }).lean();
       const websites = sites.map(s => s.website).filter(Boolean);
-      const logs = websites.length
-        ? await Log.find({ userId, website: { $in: websites }, timestamp: { $gte: new Date(now.getTime() - DAY_MS), $lte: now } })
-          .select("website messagetype success statusCode responseTime rating sslExpiryDays errorType timestamp dnsResolutionTime")
-          .sort({ timestamp: 1 })
-          .lean()
-        : [];
-      const statsBySite = calculateStatsBySite(logs, { slowThreshold });
-      for (const w of websites) statsBySite[w] ??= { totalChecks: 0, downtimeEvents: 0 };
+      // Same calculation and 24-hour window as the dashboard (utils/metrics.js), only this user's sites
+      const statsBySite = websites.length
+        ? await statsReader.statsForUser({
+          userId,
+          websites,
+          onlyWebsites: true,
+          start: new Date(now.getTime() - DAY_MS),
+          now,
+          rangeLabel: "last 24 hours"
+        })
+        : {};
 
       const body = buildReportBody(statsBySite, now);
       const attachments = [];

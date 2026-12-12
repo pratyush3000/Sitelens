@@ -168,19 +168,95 @@ describe("monitoring and admin routes", () => {
       assert.equal(Log.store.some(l => l.userId === BOB && l.website === SHARED), true, "Bob's logs survive");
     });
 
-    test("hostname fallback cannot delete another user's site", async () => {
-      // Alice does not monitor bob.example.com; the fallback regex used to delete it for everyone
-      const { body } = await call("POST", "/api/remove-site", { token: aliceToken(), body: { url: "https://bob.example.com/other" } });
-      assert.equal(body.success, true);
+    test("a URL the caller does not monitor deletes nothing (no hostname fallback) → 404", async () => {
+      // Alice does not monitor bob.example.com; an old hostname fallback used to delete by host
+      const { status, body } = await call("POST", "/api/remove-site", { token: aliceToken(), body: { url: "https://bob.example.com/other" } });
+      assert.equal(status, 404);
+      assert.equal(body.success, false);
+      assert.equal(body.removedSite, false);
+      assert.match(body.message, /exact URL/);
+      assert.equal(Site.store.some(s => s.website === "https://bob.example.com/blog"), true);
+      assert.equal(Log.store.some(l => l.website === "https://bob.example.com/blog"), true);
+    });
+
+    test("another path on the caller's own host does not delete the caller's site", async () => {
+      const { status, body } = await call("POST", "/api/remove-site", { token: bobToken(), body: { url: "https://bob.example.com/other" } });
+      assert.equal(status, 404);
       assert.equal(body.removedSite, false);
       assert.equal(Site.store.some(s => s.website === "https://bob.example.com/blog"), true);
       assert.equal(Log.store.some(l => l.website === "https://bob.example.com/blog"), true);
     });
 
-    test("hostname fallback still removes the caller's own matching site", async () => {
-      const { body } = await call("POST", "/api/remove-site", { token: bobToken(), body: { url: "https://bob.example.com/other" } });
-      assert.equal(body.removedSite, true);
-      assert.equal(Site.store.some(s => s.website === "https://bob.example.com/blog"), false);
+    describe("several URLs on the same domain", () => {
+      const SAME_HOST = [
+        "https://multi.example.com",          // root, legacy stored form (no trailing slash)
+        "https://multi.example.com:8443/",
+        "https://multi.example.com/api",
+        "https://multi.example.com/API",
+        "https://multi.example.com/api/health",
+        "https://multi.example.com/api?v=2",
+        "http://multi.example.com:8080/status"
+      ];
+      const seedMulti = () => {
+        for (const owner of [ALICE, BOB]) {
+          for (const website of SAME_HOST) {
+            Site.store.push({ userId: owner, website });
+            Log.store.push({ userId: owner, website, messagetype: "up", success: true, statusCode: 200, responseTime: 100, timestamp: minutesAgo(3) });
+          }
+        }
+      };
+      const remaining = owner => Site.store.filter(s => s.userId === owner && s.website.includes("multi.example.com")).map(s => s.website).sort();
+      const remainingLogs = owner => Log.store.filter(l => l.userId === owner && l.website.includes("multi.example.com")).map(l => l.website).sort();
+
+      for (const [input, target] of [
+        ["https://multi.example.com/api", "https://multi.example.com/api"],
+        ["https://multi.example.com/API", "https://multi.example.com/API"],
+        ["https://multi.example.com/api?v=2", "https://multi.example.com/api?v=2"],
+        ["https://multi.example.com/api/health", "https://multi.example.com/api/health"],
+        ["https://multi.example.com:8443/", "https://multi.example.com:8443/"],
+        ["MULTI.example.com:8443", "https://multi.example.com:8443/"],
+        ["http://multi.example.com:8080/status", "http://multi.example.com:8080/status"],
+        ["https://multi.example.com", "https://multi.example.com"],
+        ["multi.example.com/", "https://multi.example.com"]
+      ]) {
+        test(`removing ${input} deletes only ${target}, only for the caller`, async () => {
+          seedMulti();
+          const { status, body } = await call("POST", "/api/remove-site", { token: aliceToken(), body: { url: input } });
+          assert.equal(status, 200);
+          assert.equal(body.success, true);
+          assert.equal(body.removedSite, true);
+          assert.equal(body.removedLogs, 1);
+          const expected = SAME_HOST.filter(u => u !== target).sort();
+          assert.deepEqual(remaining(ALICE), expected, "every other URL on the host is kept");
+          assert.deepEqual(remainingLogs(ALICE), expected, "every other URL keeps its logs");
+          assert.deepEqual(remaining(BOB), [...SAME_HOST].sort(), "the other user's copies are untouched");
+          assert.deepEqual(remainingLogs(BOB), [...SAME_HOST].sort());
+        });
+      }
+
+      for (const input of ["https://multi.example.com/ap", "https://multi.example.com/api/", "https://multi.example.com:9999/",
+        "https://multi.example.com/api?v=3", "https://multi.example.com/Api", "http://multi.example.com/status", "https://multi.example.co"]) {
+        test(`near-miss ${input} deletes nothing`, async () => {
+          seedMulti();
+          const { status, body } = await call("POST", "/api/remove-site", { token: aliceToken(), body: { url: input } });
+          assert.equal(status, 404);
+          assert.equal(body.success, false);
+          assert.deepEqual(remaining(ALICE), [...SAME_HOST].sort());
+          assert.deepEqual(remainingLogs(ALICE), [...SAME_HOST].sort());
+        });
+      }
+
+      test("delete queries use only exact values (no regex, no pattern)", async () => {
+        seedMulti();
+        await call("POST", "/api/remove-site", { token: aliceToken(), body: { url: "https://multi.example.com/api" } });
+        const deletes = [...Site.calls, ...Log.calls].filter(c => c.op === "deleteMany");
+        assert.equal(deletes.length, 2);
+        for (const { filter } of deletes) {
+          assert.deepEqual(Object.keys(filter).sort(), ["userId", "website"]);
+          assert.deepEqual(filter.website, { $in: ["https://multi.example.com/api"] });
+          assert.equal(String(filter.userId), ALICE);
+        }
+      });
     });
 
     test("every delete query is scoped to the caller", async () => {
