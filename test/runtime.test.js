@@ -7,6 +7,7 @@ import { createMonitoringService } from "../services/monitoringService.js";
 import { createFakeModel } from "./helpers/fakeModel.js";
 import { createFakeClock } from "./helpers/fakeClock.js";
 import { createMemoryLeaseStore } from "./helpers/memoryLeaseStore.js";
+import { createMemoryNotificationStore } from "../monitoring/notificationQueue.js";
 
 const quiet = { log() {}, warn() {}, error() {} };
 const CONFIG = {
@@ -30,6 +31,9 @@ function world() {
   };
   const sentMail = [];
   const db = { ready: true };
+  const notificationStore = createMemoryNotificationStore(); // shared by all processes, like the MongoDB outbox
+  const net = { status: {} }; // website -> HTTP status (default 200)
+  const mail = { mode: "ok" }; // ok | hang | fail
   const make = name => createMonitoringRuntime({
     mode: name,
     config: CONFIG,
@@ -37,10 +41,17 @@ function world() {
     models,
     leaseStore,
     isDbReady: () => db.ready,
-    http: async () => ({ status: 200, data: { destroy() {} } }),
+    notificationStore,
+    http: async ({ url }) => ({ status: net.status[url] ?? 200, data: { destroy() {} } }),
     resolveDns: async () => 3,
     sslLookup: async () => 60,
-    createTransport: () => ({ sendMail: async m => sentMail.push(m) }),
+    createTransport: () => ({
+      sendMail: async m => {
+        if (mail.mode === "hang") return new Promise(() => {}); // like an unreachable mail server
+        if (mail.mode === "fail") throw new Error("connect ECONNREFUSED");
+        sentMail.push(m);
+      }
+    }),
     makePdf: async () => Buffer.from(""),
     makeChart: async () => null,
     clock,
@@ -49,7 +60,16 @@ function world() {
     ownerId: name,
     log: quiet
   });
-  return { clock, leaseStore, models, sentMail, db, make };
+  return { clock, leaseStore, models, sentMail, db, make, notificationStore, net, mail };
+}
+
+const A = "https://a.test/";
+const checksOf = (w, site) => w.models.Log.store.filter(l => l.website === site).map(l => l.timestamp.getTime());
+const subjects = w => w.sentMail.map(m => m.subject.replace(/: .*/, ""));
+async function stopAll(w, ...rts) {
+  const s = Promise.all(rts.map(rt => rt.stop()));
+  await w.clock.advance(30_000);
+  await s;
 }
 
 describe("monitoring runtime", () => {
@@ -167,5 +187,111 @@ describe("lease hand-back", () => {
     const s = rt.stop();
     await w.clock.advance(1000);
     await s;
+  });
+});
+
+describe("alerts never block monitoring (notification outbox)", () => {
+  test("a hanging mail server: the site is still checked every 20 s and the DOWN alert is retried", async () => {
+    const w = world();
+    w.net.status[A] = 503;
+    w.mail.mode = "hang";
+    const rt = w.make("embedded");
+    rt.start();
+    await w.clock.advance(5 * 60_000);
+    // (check timestamps use the real clock, so compare counts against a healthy site checked on the same schedule)
+    assert.equal(checksOf(w, A).length, 15, "one check every 20 s for 5 minutes: none missed while the email hangs");
+    assert.equal(checksOf(w, A).length, checksOf(w, "https://b.test/").length);
+    const row = w.notificationStore.rows.find(r => r.type === "down");
+    assert.ok(row.attempts >= 2, "send attempts are cut off and retried");
+    assert.match(row.lastError, /timed out/);
+    assert.equal(w.notificationStore.rows.length, 1, "one DOWN alert for the outage");
+    await stopAll(w, rt);
+  });
+
+  test("a failing mail server: monitoring is unaffected; once email works again the DOWN, then the RECOVERED, are delivered", async () => {
+    const w = world();
+    w.net.status[A] = 503;
+    w.mail.mode = "fail";
+    const rt = w.make("embedded");
+    rt.start();
+    await w.clock.advance(2 * 60_000);
+    w.net.status[A] = 200; // recovers while the DOWN email is still failing
+    await w.clock.advance(60_000);
+    assert.deepEqual(w.sentMail, []);
+    assert.equal(w.notificationStore.rows.find(r => r.type === "recovered").status, "pending", "RECOVERED waits for its DOWN");
+    w.mail.mode = "ok";
+    await w.clock.advance(10 * 60_000);
+    assert.deepEqual(subjects(w).filter(s => /a\.test|Alert|Recovered/.test(s)), ["🚨 Website Down Alert", "✅ Website Recovered"]);
+    assert.equal(checksOf(w, A).length, checksOf(w, "https://b.test/").length, "no missed checks");
+    await stopAll(w, rt);
+  });
+
+  test("restart: an alert queued by a process that stopped before sending is sent once by the next process", async () => {
+    const w = world();
+    w.net.status[A] = 503;
+    w.mail.mode = "hang";
+    const first = w.make("old");
+    first.start();
+    await w.clock.advance(45_000); // DOWN confirmed and queued, email stuck
+    await stopAll(w, first);
+    assert.equal(w.sentMail.length, 0);
+    w.mail.mode = "ok";
+    const second = w.make("new");
+    second.start();
+    await w.clock.advance(5 * 60_000);
+    const downs = w.sentMail.filter(m => /Down Alert: https:\/\/a\.test/.test(m.subject));
+    assert.equal(downs.length, 1, "sent exactly once");
+    assert.equal(w.notificationStore.rows.filter(r => r.type === "down").length, 1, "the new process did not queue it again");
+    await stopAll(w, second);
+  });
+
+  test("restart during an outage, then recovery: one DOWN and one RECOVERED in total, in that order", async () => {
+    const w = world();
+    w.net.status[A] = 503;
+    const first = w.make("old");
+    first.start();
+    await w.clock.advance(2 * 60_000);
+    await stopAll(w, first);
+    const second = w.make("new");
+    second.start();
+    await w.clock.advance(2 * 60_000);
+    w.net.status[A] = 200;
+    await w.clock.advance(2 * 60_000);
+    const forA = w.sentMail.filter(m => m.subject.includes("https://a.test/")).map(m => m.subject.replace(/: .*/, ""));
+    assert.deepEqual(forA, ["🚨 Website Down Alert", "✅ Website Recovered"]);
+    const rows = w.notificationStore.rows.filter(r => r.website === A);
+    assert.equal(new Set(rows.map(r => new Date(r.episodeStart).getTime())).size, 1, "both belong to the same outage");
+    await stopAll(w, second);
+  });
+
+  test("two processes during a handover never produce duplicate alerts", async () => {
+    const w = world();
+    w.net.status[A] = 503;
+    const a = w.make("A");
+    const b = w.make("B");
+    a.start();
+    b.start();
+    await w.clock.advance(2 * 60_000);
+    const sa = a.stop();
+    await w.clock.advance(30_000);
+    await sa;
+    w.net.status[A] = 200;
+    await w.clock.advance(3 * 60_000);
+    const forA = w.sentMail.filter(m => m.subject.includes("https://a.test/")).map(m => m.subject.replace(/: .*/, ""));
+    assert.deepEqual(forA, ["🚨 Website Down Alert", "✅ Website Recovered"]);
+    await stopAll(w, b);
+  });
+
+  test("internal diagnostics: the heartbeat record carries the outbox counts", async () => {
+    const w = world();
+    w.net.status[A] = 503;
+    const rt = w.make("embedded");
+    rt.start();
+    await w.clock.advance(2 * 60_000);
+    const n = w.models.WorkerStatus.doc.notifications;
+    assert.equal(n.sent, 1);
+    assert.equal(n.pending, 0);
+    assert.equal(n.failed, 0);
+    await stopAll(w, rt);
   });
 });

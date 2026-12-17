@@ -1,4 +1,5 @@
-// One website check: HTTP probe + DNS timing, stored as a Log, with confirmed up/down alerts to the site owner.
+// One website check: HTTP probe + DNS timing, stored as a Log. Confirmed DOWN / RECOVERED changes are added to the
+// notification outbox (monitoring/notificationQueue.js); the check never waits for an email to be sent.
 //
 // - HEAD first; if the server rejects HEAD (>= 400) or HEAD fails, a GET is sent as a stream and closed as soon as
 //   the headers arrive, so the body is never downloaded. Response time is time-to-headers.
@@ -9,9 +10,13 @@ import axios from "axios";
 import dns from "dns";
 import sslChecker from "ssl-checker";
 
-import { classifyCheckResult, advanceAlertState, restoreAlertState } from "../utils/monitorLogic.js";
+import { classifyCheckResult, advanceAlertState, restoreAlertState, alertStateFromLog } from "../utils/monitorLogic.js";
 import { PERFORMANCE_THRESHOLDS } from "../config.js";
 import { realClock } from "./lease.js";
+
+const RESTORE_LOGS = 10;
+// Stored logs that count as "site answered" for alerts (alertStateFromLog() === "up")
+const AVAILABLE_FILTER = [{ messagetype: "up" }, { errorType: "client_error" }, { statusCode: { $gte: 400, $lt: 500 } }];
 
 const REQUEST_HEADERS = {
   "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
@@ -94,7 +99,7 @@ export function createChecker({
   Log,
   Site,
   isOwner = () => true,
-  notifySiteOwner = async () => {},
+  enqueueAlert = async () => ({ queued: true }), // adds a DOWN / RECOVERED alert to the outbox (never sends email)
   http = axios.request,
   resolveDns = resolveDnsTimed,
   sslLookup = defaultSslLookup,
@@ -104,7 +109,7 @@ export function createChecker({
   downConfirmations = 2,
   log = console
 }) {
-  const alertStates = new Map(); // site key -> { confirmed, consecutiveDown }
+  const alertStates = new Map(); // site key -> { confirmed, consecutiveDown, downSince }
   const sslCache = new Map(); // hostname -> { days, checkedAt, pending }
 
   function sslDaysFor(website) {
@@ -201,8 +206,8 @@ export function createChecker({
 
     // Restore confirmation state after a restart from the latest stored logs (before saving this one)
     if (!alertStates.has(key)) {
-      const recent = await Log.find({ website, userId }).sort({ timestamp: -1 }).limit(10).lean();
-      if (!alertStates.has(key)) alertStates.set(key, restoreAlertState(recent, { confirmations: downConfirmations }));
+      const restored = await restoreFromLogs(website, userId);
+      if (!alertStates.has(key)) alertStates.set(key, restored);
     }
 
     // Guards: dropped, removed, or no longer the lease holder -> do not write anything
@@ -215,6 +220,34 @@ export function createChecker({
     if (signal.aborted) return { skipped: signal.reason?.reason || "aborted" };
     if (!isOwner()) return { skipped: "not_owner" };
 
+    const { state, transition, episodeStart } = advanceAlertState(alertStates.get(key), result.alertState, {
+      confirmations: downConfirmations,
+      at: logData.timestamp
+    });
+
+    // A state change is queued BEFORE the log is saved, and the in-memory state only moves on once both are stored.
+    // If either write fails (or the process dies in between), the next check detects the same change for the same
+    // outage, which has the same outbox key, so the alert is queued exactly once. The email itself is sent later by
+    // the notification loop: this check never waits for email delivery.
+    let queued = null;
+    if (transition) {
+      try {
+        queued = await enqueueAlert({
+          type: transition,
+          userId,
+          website,
+          episodeStart: episodeStart ?? logData.timestamp,
+          detectedAt: logData.timestamp,
+          error: logData.error,
+          statusCode,
+          responseTime
+        });
+      } catch (err) {
+        log.error?.(`❌ Could not queue ${transition.toUpperCase()} alert for ${website}: ${err.message} (retried on the next check)`);
+        queued = false;
+      }
+    }
+
     try {
       await Log.create(logData);
     } catch (err) {
@@ -222,26 +255,42 @@ export function createChecker({
       return { saved: false, logData };
     }
 
-    const { state, transition } = advanceAlertState(alertStates.get(key), result.alertState, { confirmations: downConfirmations });
-    alertStates.set(key, state);
+    if (queued !== false) alertStates.set(key, state);
 
     if (result.errorType && result.errorType !== "blocked") {
       log.warn?.(`[${result.errorType.toUpperCase()}] ${website}: ${logData.error || statusCode}`);
     }
 
-    if (transition) {
-      if (!isOwner() || signal.aborted) return { saved: true, logData, transition: null, alertSkipped: "not_owner" };
-      try {
-        await notifySiteOwner(userId, website, transition, {
-          ts: logData.timestamp.toISOString(),
-          error: logData.error,
-          respTime: responseTime
-        });
-      } catch (err) {
-        log.error?.(`❌ Alert failed for ${website}: ${err.message}`);
-      }
+    return { saved: true, logData, transition: queued === false ? null : transition, ...(queued === false && { alertQueueFailed: transition }) };
+  }
+
+  // Alert state from the stored logs. When the newest logs are all one long outage, the outage may have started before
+  // them: look up its real first failed check so the RECOVERED alert matches the DOWN alert of the same outage.
+  async function restoreFromLogs(website, userId) {
+    const recent = await Log.find({ website, userId }).sort({ timestamp: -1 }).limit(RESTORE_LOGS).lean();
+    const state = restoreAlertState(recent, { confirmations: downConfirmations });
+    if (state.confirmed !== "down" || recent.length < RESTORE_LOGS) return state;
+    const oldest = recent[recent.length - 1];
+    if (alertStateFromLog(oldest) === "up") return state; // the outage started inside the replayed logs
+    try {
+      const lastUp = await Log.findOne({ website, userId, timestamp: { $lt: oldest.timestamp }, $or: AVAILABLE_FILTER })
+        .sort({ timestamp: -1 })
+        .select("timestamp")
+        .lean();
+      const firstDown = await Log.findOne({
+        website,
+        userId,
+        messagetype: "down",
+        timestamp: { ...(lastUp ? { $gt: lastUp.timestamp } : {}), $lte: oldest.timestamp }
+      })
+        .sort({ timestamp: 1 })
+        .select("timestamp")
+        .lean();
+      if (firstDown?.timestamp) state.downSince = new Date(firstDown.timestamp);
+    } catch (err) {
+      log.warn?.(`⚠️ Could not look up the start of the outage for ${website}: ${err.message}`);
     }
-    return { saved: true, logData, transition };
+    return state;
   }
 
   return {

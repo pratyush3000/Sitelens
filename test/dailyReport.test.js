@@ -1,7 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
-import { createNotifier, isReportDue, utcDateKey } from "../monitoring/notifier.js";
+import { createNotifier, isReportDue, utcDateKey, alertEmail } from "../monitoring/notifier.js";
 import { createFakeModel } from "./helpers/fakeModel.js";
 import { intInRange } from "../utils/env.js";
 
@@ -39,7 +39,7 @@ const SITES = [
 ];
 const DUE = new Date(Date.UTC(2026, 11, 6, 21, 30));
 
-function setup({ dailyReport = createDailyReportStore(), sendMail } = {}) {
+function setup({ dailyReport = createDailyReportStore(), sendMail, createTransport } = {}) {
   const sent = [];
   const at = m => new Date(DUE.getTime() - m * 60_000);
   const logs = [
@@ -55,7 +55,7 @@ function setup({ dailyReport = createDailyReportStore(), sendMail } = {}) {
     Site: createFakeModel(SITES),
     Log: createFakeModel(logs),
     DailyReport: dailyReport,
-    createTransport: () => ({ sendMail: sendMail || (async m => { sent.push(m); return { messageId: "1" }; }) }),
+    createTransport: createTransport || (() => ({ sendMail: sendMail || (async m => { sent.push(m); return { messageId: "1" }; }) })),
     makePdf: async () => Buffer.from("pdf"),
     makeChart: async () => null,
     reportHour: 21,
@@ -179,18 +179,54 @@ describe("per-user daily reports", () => {
 });
 
 describe("alert emails", () => {
+  const row = (type, extra = {}) => ({
+    type, userId: "u1", website: "https://x.test/<script>", episodeStart: new Date("2026-12-12T12:40:42Z"),
+    detectedAt: new Date("2026-12-12T12:41:02Z"), error: "<b>boom</b>", responseTime: 5, ...extra
+  });
+
   test("go to the site owner with escaped HTML", async () => {
     const { notifier, sent } = setup();
-    const ok = await notifier.notifySiteOwner("u1", "https://x.test/<script>", "down", { ts: "t", error: "<b>boom</b>", respTime: 5 });
-    assert.equal(ok, true);
+    await notifier.sendAlert(row("down"));
     assert.equal(sent[0].to, "alice@example.test");
     assert.doesNotMatch(sent[0].html, /<script>|<b>/);
     assert.match(sent[0].subject, /Down Alert/);
+    assert.match(sent[0].html, /First failed check: 2026-12-12T12:40:42/);
   });
 
-  test("an owner without an email gets nothing", async () => {
+  test("an owner without an email gets nothing, and it is a permanent failure (no retries)", async () => {
     const { notifier, sent } = setup();
-    assert.equal(await notifier.notifySiteOwner("u3", "https://carol.test/", "down", {}), false);
+    await assert.rejects(notifier.sendAlert(row("down", { userId: "u3" })), err => err.permanent === true);
     assert.equal(sent.length, 0);
   });
+
+  test("a mail server failure is reported to the caller (the outbox retries it)", async () => {
+    const { notifier } = setup({ createTransport: () => ({ sendMail: async () => { throw new Error("connect ETIMEDOUT for bob@example.test"); } }) });
+    await assert.rejects(notifier.sendAlert(row("down")), /ETIMEDOUT/);
+  });
+
+  test("the mail transport gets short time limits instead of the 2-minute defaults", async () => {
+    let options;
+    const { notifier } = setup({ createTransport: o => { options = o; return { sendMail: async () => {} }; } });
+    await notifier.sendAlert(row("down"));
+    assert.equal(options.connectionTimeout, 15000);
+    assert.equal(options.greetingTimeout, 15000);
+    assert.equal(options.socketTimeout, 15000);
+  });
+
+  test("RECOVERED after a delivered DOWN is a normal recovery email", () => {
+    const e = alertEmail(row("recovered", { detectedAt: new Date("2026-12-12T13:40:42Z") }), { downOutcome: "sent" });
+    assert.match(e.subject, /^✅ Website Recovered/);
+    assert.match(e.body, /Down since: 2026-12-12T12:40:42.000Z \(1 h\)/);
+  });
+
+  for (const [outcome, why] of [["failed", /could not be delivered\./], ["expired", /could not be delivered in time/], ["missing", /no record of sending it/]]) {
+    test(`RECOVERED whose DOWN alert was ${outcome} becomes an outage summary`, () => {
+      const e = alertEmail(row("recovered", { detectedAt: new Date("2026-12-12T13:40:42Z") }), { downOutcome: outcome });
+      assert.match(e.subject, /^⚠️ Outage summary \(now recovered\)/);
+      assert.match(e.body, /Outage started: 2026-12-12T12:40:42.000Z/);
+      assert.match(e.body, /Duration: 1 h/);
+      assert.match(e.body, /You did not receive a DOWN alert for this outage because/);
+      assert.match(e.body, why);
+    });
+  }
 });

@@ -21,6 +21,9 @@ describe("heartbeat evaluation", () => {
     assert.equal(evaluateHeartbeat({ lastHeartbeatAt: new Date(NOW - 10_000) }, NOW, 90_000).status, "healthy");
     assert.equal(evaluateHeartbeat({ lastHeartbeatAt: new Date(NOW - 91_000) }, NOW, 90_000).status, "stale");
     assert.equal(evaluateHeartbeat(null, NOW).status, "missing");
+    // outbox counts are stored in the heartbeat record for internal use but never returned by the public /health
+    const pub = evaluateHeartbeat({ lastHeartbeatAt: new Date(NOW - 10_000), notifications: { pending: 3, failed: 1 } }, NOW, 90_000);
+    assert.equal("notifications" in pub, false);
   });
 });
 

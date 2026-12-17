@@ -13,6 +13,7 @@ const workerStatusSchema = new mongoose.Schema({
   checksLastMinute: { type: Number },
   maxLagMs: { type: Number },
   dbConnected: { type: Boolean },
+  notifications: { type: mongoose.Schema.Types.Mixed }, // outbox counts by status (internal diagnostics)
   commit: { type: String }
 }, { versionKey: false });
 

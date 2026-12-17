@@ -10,6 +10,7 @@ import Site from "./models/Site.js";
 import User from "./models/User.js";
 import DailyReport from "./models/DailyReport.js";
 import WorkerStatus from "./models/WorkerStatus.js";
+import Notification from "./models/Notification.js";
 import { createMonitoringRuntime } from "./monitoring/runtime.js";
 import { createMongoLeaseStore, LEASE_COLLECTION } from "./monitoring/lease.js";
 import { runWorker } from "./monitoring/workerLifecycle.js";
@@ -25,6 +26,7 @@ await runWorker({
   connect: async () => {
     await connectDB({ exitOnFailure: false });
     await DailyReport.init(); // unique { userId, date } index must exist before reports are claimed
+    await Notification.init(); // unique alert key index must exist before alerts are queued
   },
   disconnect: () => disconnectDB(),
   createRuntime: () =>
@@ -32,7 +34,7 @@ await runWorker({
       mode: "worker",
       config: MONITORING_CONFIG,
       emailConfig: EMAIL_CONFIG,
-      models: { Log, Site, User, DailyReport, WorkerStatus },
+      models: { Log, Site, User, DailyReport, WorkerStatus, Notification },
       leaseStore: createMongoLeaseStore({ getCollection: () => mongoose.connection.db.collection(LEASE_COLLECTION) }),
       isDbReady: () => isDbConnected()
     }),

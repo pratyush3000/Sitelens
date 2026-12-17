@@ -1,5 +1,6 @@
 // script.js - dashboard frontend (expects /stats endpoint)
 const REFRESH_INTERVAL = 5000; // ms
+const REQUEST_TIMEOUT = 15000; // ms; a refresh or startup request without an answer is given up after this time
 let autoRefresh = true;
 let timer = null;
 
@@ -55,6 +56,36 @@ function authHeaders() {
   return {
     Authorization: `Bearer ${token}`
   };
+}
+
+// Did the server reject our login? 401 = no token; 403 with this exact message = invalid or expired token
+// (authenticateToken in utils/auth.js). Any other 403 is about something else and must not log the user out.
+async function isLoginRejected(res) {
+  if (res.status === 401) return true;
+  if (res.status !== 403) return false;
+  const body = await res.clone().json().catch(() => null);
+  return body?.message === "Invalid or expired token";
+}
+
+// fetch() for requests that carry the saved login. Returns null when there is nothing left to do: the login was
+// rejected (the user has been logged out), or the user logged out / in again while the request was running.
+async function authFetch(url, options) {
+  const token = getToken();
+  const res = await fetch(url, options);
+  const rejected = await isLoginRejected(res);
+  if (getToken() !== token) return null;
+  if (rejected) {
+    sessionExpired();
+    return null;
+  }
+  return res;
+}
+
+// Abort signal that fires after REQUEST_TIMEOUT; call clear() once the whole answer has been read
+function requestTimeout() {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+  return { signal: controller.signal, clear: () => clearTimeout(id) };
 }
 
 // ================= AUTH UI HANDLERS =================
@@ -172,6 +203,7 @@ async function handleSignup() {
 
 function handleLogout() {
   localStorage.removeItem("authToken");
+  $("authModal").style.display = ""; // logging in through the form hides it with an inline style
   $("authModal").classList.remove("hidden");
   $("dashboard").classList.add("hidden");
   stopTimer();
@@ -183,6 +215,12 @@ function handleLogout() {
   $("signupPassword").value = "";
   $("signupError").textContent = "";
   showLogin();
+}
+
+// The server rejected our login token: log out and say why. Other errors are temporary and never log out.
+function sessionExpired() {
+  handleLogout();
+  $("loginError").textContent = "Your session has expired. Please log in again.";
 }
 
 // Expose for onclick in HTML
@@ -342,7 +380,8 @@ async function showDrawer(site){
   document.getElementById("drawerOverlay").classList.remove("hidden");
 
   try {
-    const res = await fetch('/stats', { headers: authHeaders() });
+    const res = await authFetch('/stats', { headers: authHeaders() });
+    if (!res) return;
     const data = await res.json();
     const s = data[site];
     if(!s){ content.innerHTML = `<div class="padded">No data</div>`; return; }
@@ -474,9 +513,10 @@ window.loadSiteReport = async function(site, range) {
 
   try {
     const encoded = encodeURIComponent(site);
-    const res = await fetch(`/api/report/${encoded}?range=${range}`, {
+    const res = await authFetch(`/api/report/${encoded}?range=${range}`, {
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
 
     if (!data.success) {
@@ -534,9 +574,10 @@ window.downloadSiteReport = async function(site, range) {
     const url = `/api/report/${encoded}/download?range=${range}`;
 
     // Fetch with auth headers
-    const res = await fetch(url, {
+    const res = await authFetch(url, {
       headers: authHeaders()
     });
+    if (!res) return;
 
     if (!res.ok) {
       const data = await res.json();
@@ -575,9 +616,10 @@ async function loadIncidents(site) {
 
   try {
     const encoded = encodeURIComponent(site);
-    const res = await fetch(`/api/incidents/${encoded}`, {
+    const res = await authFetch(`/api/incidents/${encoded}`, {
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
 
     if (!data.success) {
@@ -635,13 +677,29 @@ async function loadIncidents(site) {
 }
 
 // ================= MAIN =================
-async function loadStats(){
-  try {
-    const res = await fetch('/stats', {
-      headers: authHeaders()
-    });
+// Auto-refresh: a temporary error (network, server restarting, 5xx) keeps the last numbers on screen, shows a
+// "retrying" note and tries again on the next tick. A request that gets no answer is given up after REQUEST_TIMEOUT,
+// so it cannot block later refreshes. Only a rejected login (see isLoginRejected) stops the refresh.
+let statsLoading = false;
+let lastStatsOkAt = null;
+function showRefreshProblem(problem) {
+  const ok = lastStatsOkAt ? lastStatsOkAt.toLocaleString() : "—";
+  const text = problem ? `${ok} · connection problem, retrying…` : ok;
+  if ($('lastUpdated')) $('lastUpdated').innerText = text;
+  if ($('lastUpdatedFooter')) $('lastUpdatedFooter').innerText = text;
+}
 
-    if(!res.ok) throw new Error('Failed /stats');
+async function loadStats(){
+  if (statsLoading) return; // previous refresh still running (slow server): skip this tick
+  statsLoading = true;
+  const timeout = requestTimeout();
+  try {
+    const res = await authFetch('/stats', {
+      headers: authHeaders(),
+      signal: timeout.signal
+    });
+    if (!res) return;
+    if(!res.ok) throw new Error(`Failed /stats (HTTP ${res.status})`);
 
     const data = await res.json();
     renderOverview(data);
@@ -652,12 +710,14 @@ async function loadStats(){
       container.appendChild(makeCard(site, data[site]));
     });
 
-    const timeStr = new Date().toLocaleString();
-if($('lastUpdated')) $('lastUpdated').innerText = timeStr;
-if($('lastUpdatedFooter')) $('lastUpdatedFooter').innerText = timeStr;
+    lastStatsOkAt = new Date();
+    showRefreshProblem(false);
   } catch (err){
-    console.error('Failed to load stats', err);
-    stopTimer();
+    console.error('Failed to load stats (will retry)', err);
+    showRefreshProblem(true);
+  } finally {
+    timeout.clear();
+    statsLoading = false;
   }
 }
 
@@ -675,7 +735,7 @@ async function addSite() {
   btn.disabled = true;
 
   try {
-    const res = await fetch("/api/add-site", {
+    const res = await authFetch("/api/add-site", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -683,6 +743,7 @@ async function addSite() {
       },
       body: JSON.stringify({ url })
     });
+    if (!res) return;
     const data = await res.json();
 
     if (data.success) {
@@ -707,7 +768,7 @@ async function removeSite(url) {
   if (!confirm(`Stop monitoring "${url}"? This will remove the site and its logs.`)) return;
 
   try {
-    const res = await fetch("/api/remove-site", {
+    const res = await authFetch("/api/remove-site", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -715,6 +776,7 @@ async function removeSite(url) {
       },
       body: JSON.stringify({ url })
     });
+    if (!res) return;
     const data = await res.json();
 
     if (data.success) {
@@ -741,13 +803,21 @@ async function initApp() {
     $("dashboard").classList.add("hidden");
     return;
   }
+  const timeout = requestTimeout();
   try {
-    const res = await fetch("/api/auth/me", { headers: { Authorization: `Bearer ${token}` } });
+    const res = await authFetch("/api/auth/me", { headers: authHeaders(), signal: timeout.signal });
+    if (!res) return; // the saved login is no longer valid (login form and message are shown)
+    if (res.status === 404) {
+      const body = await res.json().catch(() => null);
+      if (body?.message === "User not found") { sessionExpired(); return; } // the account was deleted
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`); // server starting / temporary problem: keep the login
     const data = await res.json();
-    if (res.ok && data.success && data.user) {
+    if (data.success && data.user) {
       $("userInfo").textContent = data.user.username || data.user.email;
       $("authModal").classList.add("hidden");
       $("dashboard").classList.remove("hidden");
+      $("loginError").textContent = "";
       loadStats();
       startTimer();
     } else {
@@ -755,10 +825,16 @@ async function initApp() {
       $("authModal").classList.remove("hidden");
       $("dashboard").classList.add("hidden");
     }
-  } catch {
-    localStorage.removeItem("authToken");
+  } catch (err) {
+    if (getToken() !== token) return; // the user logged in through the form meanwhile
+    // Network error, no answer or server waking up: keep the saved login and try again shortly
+    console.error("Startup check failed (will retry)", err);
     $("authModal").classList.remove("hidden");
     $("dashboard").classList.add("hidden");
+    $("loginError").textContent = "Can't reach SiteLens right now. Retrying…";
+    setTimeout(initApp, 5000);
+  } finally {
+    timeout.clear();
   }
 }
 
@@ -788,7 +864,7 @@ window.checkVisibility = async function() {
   `;
 
   try {
-    const res = await fetch("/api/ai-visibility", {
+    const res = await authFetch("/api/ai-visibility", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -796,6 +872,7 @@ window.checkVisibility = async function() {
       },
       body: JSON.stringify({ brandName, keyword })
     });
+    if (!res) { resultsDiv.innerHTML = ""; return; }
 
     const data = await res.json();
 
@@ -879,9 +956,10 @@ async function loadAIHistory() {
   if (!historyDiv) return;
 
   try {
-    const res = await fetch("/api/ai-visibility/history", {
+    const res = await authFetch("/api/ai-visibility/history", {
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
 
     if (!data.success || data.history.length === 0) {
@@ -1132,9 +1210,10 @@ async function loadMonitors() {
   if (!listDiv) return;
 
   try {
-    const res = await fetch("/api/ai-visibility/monitors", {
+    const res = await authFetch("/api/ai-visibility/monitors", {
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
 
     if (!data.success || data.monitors.length === 0) {
@@ -1220,10 +1299,11 @@ async function loadMonitors() {
 window.deleteMonitor = async function(id) {
   if (!confirm("Remove this monitor?")) return;
   try {
-    const res = await fetch(`/api/ai-visibility/monitor/${id}`, {
+    const res = await authFetch(`/api/ai-visibility/monitor/${id}`, {
       method: "DELETE",
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
     if (data.success) loadMonitors();
     else alert(data.message || "Failed to remove monitor");
@@ -1235,10 +1315,11 @@ window.deleteMonitor = async function(id) {
 window.cancelNextCheck = async function(id) {
   if (!confirm("Skip the next scheduled check for this monitor?")) return;
   try {
-    const res = await fetch(`/api/ai-visibility/monitor/${id}/cancel-next-check`, {
+    const res = await authFetch(`/api/ai-visibility/monitor/${id}/cancel-next-check`, {
       method: "POST",
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
     if (data.success) {
       alert("Next check cancelled ✓");
@@ -1253,10 +1334,11 @@ window.cancelNextCheck = async function(id) {
 
 window.resumeCheck = async function(id) {
   try {
-    const res = await fetch(`/api/ai-visibility/monitor/${id}/resume-check`, {
+    const res = await authFetch(`/api/ai-visibility/monitor/${id}/resume-check`, {
       method: "POST",
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
     if (data.success) {
       alert("Monitor resumed ✓");
@@ -1278,10 +1360,11 @@ window.runCheckNow = async function(id, brandName) {
     statusDiv.style.color = "#dc2626";
     statusDiv.textContent = `⏳ Running check for ${brandName}...`;
 
-    const res = await fetch(`/api/ai-visibility/monitor/${id}/run-now`, {
+    const res = await authFetch(`/api/ai-visibility/monitor/${id}/run-now`, {
       method: "POST",
       headers: authHeaders()
     });
+    if (!res) { statusDiv.style.display = "none"; return; }
 
     const data = await res.json();
 
@@ -1328,7 +1411,7 @@ async function saveMonitor() {
   }
 
   try {
-    const res = await fetch("/api/ai-visibility/monitor", {
+    const res = await authFetch("/api/ai-visibility/monitor", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1336,6 +1419,7 @@ async function saveMonitor() {
       },
       body: JSON.stringify({ brandName, keyword, aliases, checkFrequency, preferredTime, preferredDay, timezone })
     });
+    if (!res) return;
     const data = await res.json();
     if (data.success) {
       document.getElementById("monitorBrandInput").value = "";
@@ -1390,9 +1474,10 @@ window.showTrend = async function(brandName, keyword) {
 
   try {
     const params = new URLSearchParams({ brandName, keyword });
-    const res = await fetch(`/api/ai-visibility/trend?${params}`, {
+    const res = await authFetch(`/api/ai-visibility/trend?${params}`, {
       headers: authHeaders()
     });
+    if (!res) return;
     const data = await res.json();
 
     if (!data.success || data.trend.length === 0) {

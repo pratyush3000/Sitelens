@@ -1,4 +1,4 @@
-// Wires lease + scheduler + checker + notifier + heartbeat together.
+// Wires lease + scheduler + checker + notification outbox + notifier + heartbeat together.
 // Used by worker.js (MONITOR_MODE=worker) and by server.js (MONITOR_MODE=embedded). Whichever process holds the lease
 // runs the checks; the others stay idle, so running both modes at once (e.g. during a rollout) never duplicates work.
 import { Lease, createOwnerId, realClock } from "./lease.js";
@@ -6,13 +6,15 @@ import { createScheduler, abortReason } from "./scheduler.js";
 import { createChecker } from "./checker.js";
 import { createNotifier } from "./notifier.js";
 import { createHeartbeat } from "./heartbeat.js";
+import { createNotificationQueue, createMongoNotificationStore, createMemoryNotificationStore } from "./notificationQueue.js";
 
 export function createMonitoringRuntime({
   mode,
   config, // MONITORING_CONFIG
   emailConfig,
-  models, // { Log, Site, User, DailyReport, WorkerStatus }
+  models, // { Log, Site, User, DailyReport, WorkerStatus, Notification }
   leaseStore,
+  notificationStore, // optional (tests); default: MongoDB outbox from models.Notification
   isDbReady,
   http, // optional overrides (tests)
   resolveDns,
@@ -27,7 +29,7 @@ export function createMonitoringRuntime({
   reportCheckMs = 60000,
   log = console
 }) {
-  const { Log, Site, User, DailyReport, WorkerStatus } = models;
+  const { Log, Site, User, DailyReport, WorkerStatus, Notification } = models;
   let scheduler = null;
   let checker = null;
 
@@ -66,11 +68,23 @@ export function createMonitoringRuntime({
     ...(makeChart && { makeChart })
   });
 
+  if (!notificationStore && !Notification) log.warn?.("⚠️ No Notification model: alerts are queued in memory only (lost on restart)");
+  const notifications = createNotificationQueue({
+    store: notificationStore ?? (Notification ? createMongoNotificationStore(Notification) : createMemoryNotificationStore()),
+    deliver: (row, opts) => notifier.sendAlert(row, opts),
+    ownerId,
+    isOwner,
+    isDbReady,
+    clock,
+    wallNow,
+    log
+  });
+
   checker = createChecker({
     Log,
     Site,
     isOwner,
-    notifySiteOwner: notifier.notifySiteOwner,
+    enqueueAlert: event => notifications.enqueue(event),
     clock,
     checkTimeoutMs: config.checkTimeoutMs,
     sslRefreshMs: config.sslRefreshMs,
@@ -101,7 +115,7 @@ export function createMonitoringRuntime({
     mode,
     isOwner,
     isDbReady,
-    getStats: () => scheduler.stats(),
+    getStats: () => ({ ...scheduler.stats(), notifications: notifications.counts() }),
     intervalMs: config.heartbeatMs,
     clock,
     wallNow,
@@ -129,6 +143,7 @@ export function createMonitoringRuntime({
     scheduler,
     checker,
     notifier,
+    notifications,
     heartbeat,
 
     start() {
@@ -138,6 +153,7 @@ export function createMonitoringRuntime({
       lease.start();
       scheduler.start();
       heartbeat.start();
+      notifications.start();
       reportTimer = clock.setTimeout(reportLoop, Math.min(reportCheckMs, 15000));
     },
 
@@ -151,6 +167,7 @@ export function createMonitoringRuntime({
       if (reportTimer) clock.clearTimeout(reportTimer);
       heartbeat.stop();
       const result = await scheduler.stop({ timeoutMs });
+      await notifications.stop(); // waits for at most one email (bounded by its send time limit)
       if (reportRun) await reportRun;
       await lease.stop();
       log.log?.(`🛑 Monitoring runtime stopped (waited for ${result.waitedFor} checks, aborted ${result.aborted})`);

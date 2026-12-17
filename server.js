@@ -27,9 +27,11 @@ import cron from "node-cron";
 import mongoose from "mongoose";
 import DailyReport from "./models/DailyReport.js";
 import WorkerStatus from "./models/WorkerStatus.js";
+import Notification from "./models/Notification.js";
 import { createMonitoringRuntime } from "./monitoring/runtime.js";
 import { createMongoLeaseStore, LEASE_COLLECTION } from "./monitoring/lease.js";
 import { getMonitoringHealth } from "./monitoring/heartbeat.js";
+import { createMongoNotificationStore } from "./monitoring/notificationQueue.js";
 import AIVisibilityLog from "./models/AIVisibilityLog.js";
 import AIVisibilityMonitor from "./models/AIVisibilityMonitor.js";
 // Connect DB and validate
@@ -39,13 +41,15 @@ validateEnvironment();
 // Website monitoring. MONITOR_MODE=worker: checks run in worker.js and this web process runs none.
 // MONITOR_MODE=embedded (default): checks run here. Either way only the holder of the MongoDB lease runs checks.
 let monitoringRuntime = null;
+const notificationStatsStore = createMongoNotificationStore(Notification); // read-only counts for the admin endpoint
 if (MONITORING_CONFIG.mode === "embedded") {
   await DailyReport.init();
+  await Notification.init(); // unique alert key index must exist before alerts are queued
   monitoringRuntime = createMonitoringRuntime({
     mode: "embedded",
     config: MONITORING_CONFIG,
     emailConfig: EMAIL_CONFIG,
-    models: { Log, Site, User, DailyReport, WorkerStatus },
+    models: { Log, Site, User, DailyReport, WorkerStatus, Notification },
     leaseStore: createMongoLeaseStore({ getCollection: () => mongoose.connection.db.collection(LEASE_COLLECTION) }),
     isDbReady: () => isDbConnected()
   });
@@ -253,7 +257,14 @@ registerMonitoringRoutes(app, {
 });
 
 // /cleanup-stats, /cleanup, /cleanup-orphans (ADMIN_API_KEY) and /trigger-ai-checks (CRON_API_KEY)
-registerAdminRoutes(app, { dataCleanup, cleanupOrphanedData, runAIVisibilityChecks, logError, ERROR_LEVELS });
+registerAdminRoutes(app, {
+  dataCleanup,
+  cleanupOrphanedData,
+  runAIVisibilityChecks,
+  getNotificationStats: () => notificationStatsStore.counts(),
+  logError,
+  ERROR_LEVELS
+});
 
 // ==================== AI SEARCH VISIBILITY ====================
 // ==================== AI SEARCH VISIBILITY ====================

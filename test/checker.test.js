@@ -4,6 +4,7 @@ import http from "node:http";
 
 import { createChecker, probe } from "../monitoring/checker.js";
 import { createFakeModel } from "./helpers/fakeModel.js";
+import { createNotificationQueue, createMemoryNotificationStore } from "../monitoring/notificationQueue.js";
 
 const quiet = { log() {}, warn() {}, error() {} };
 
@@ -103,12 +104,25 @@ describe("probe against a real local server", () => {
 });
 
 // ---------------- logic with fake HTTP ----------------
-function setup({ statuses = [], owner = true, logs = [], siteExists = true, confirmations = 2 } = {}) {
+function setup({ statuses = [], owner = true, logs = [], siteExists = true, confirmations = 2, failEnqueue = 0 } = {}) {
   const website = "https://example.test/";
   const Log = createFakeModel(logs.map(l => ({ website, userId: "u1", ...l })));
   const Site = createFakeModel(siteExists ? [{ _id: "s1", website, userId: "u1" }] : []);
   const queue = [...statuses];
+  // The real outbox (in memory, sender loop not started): alerts = queued alert types in order
+  const store = createMemoryNotificationStore();
+  const outbox = createNotificationQueue({ store, deliver: async () => {}, ownerId: "test", log: quiet });
   const alerts = [];
+  let enqueueFailures = failEnqueue;
+  const enqueueAlert = async event => {
+    if (enqueueFailures > 0) {
+      enqueueFailures--;
+      throw new Error("simulated outbox write failure");
+    }
+    const r = await outbox.enqueue(event);
+    if (r.queued) alerts.push(event.type);
+    return r;
+  };
   const state = { owner };
   const fakeHttp = async ({ method }) => {
     const next = queue.shift();
@@ -124,12 +138,12 @@ function setup({ statuses = [], owner = true, logs = [], siteExists = true, conf
     resolveDns: async () => 5,
     sslLookup: async () => 90,
     isOwner: () => state.owner,
-    notifySiteOwner: async (userId, site, transition) => alerts.push(transition),
+    enqueueAlert,
     downConfirmations: confirmations,
     log: quiet
   });
   const run = (signal) => checker.check({ key: "u1|" + website, id: "s1", website, userId: "u1" }, signal);
-  return { checker, run, Log, Site, alerts, state };
+  return { checker, run, Log, Site, alerts, state, store };
 }
 
 describe("checker: saving and guards", () => {
@@ -174,11 +188,32 @@ describe("checker: saving and guards", () => {
     assert.equal(Log.store.length, 0);
   });
 
-  test("a failed log save sends no alert", async () => {
-    const { run, Log, alerts } = setup({ statuses: [500, 500] });
+  test("a failed log save: the alert is queued once and re-detecting it on the next check adds no duplicate", async () => {
+    const { run, Log, alerts, store } = setup({ statuses: [500, 500, 500, 500] });
+    await run(); // down 1 (saved)
     Log.failCreate = true;
-    await run(); await run();
+    const r = await run(); // down 2: DOWN queued, then the log save fails
+    assert.equal(r.saved, false);
+    assert.deepEqual(alerts, ["down"]);
+    Log.failCreate = false;
+    await run(); // detects the same change again (state was not advanced): same key, no second row
+    await run();
+    assert.deepEqual(alerts, ["down"]);
+    assert.equal(store.rows.length, 1);
+  });
+
+  test("an outbox write failure is retried on the next check (no lost alert, no duplicate)", async () => {
+    const { run, alerts, store, Log } = setup({ statuses: [500, 500, 500, 500], failEnqueue: 1 });
+    await run();
+    const r = await run(); // DOWN detected, outbox write fails
+    assert.equal(r.saved, true);
+    assert.equal(r.alertQueueFailed, "down");
     assert.deepEqual(alerts, []);
+    await run(); // detected again and queued
+    await run();
+    assert.deepEqual(alerts, ["down"]);
+    assert.equal(store.rows.length, 1);
+    assert.equal(store.rows[0].episodeStart.getTime(), Log.store[0].timestamp.getTime(), "the outage starts at its first failed check");
   });
 });
 
@@ -233,18 +268,33 @@ describe("checker: alert confirmation", () => {
     assert.deepEqual(alerts, ["recovered"]);
   });
 
-  test("alerts are skipped if ownership is lost between saving and notifying", async () => {
-    const { run, alerts, state, checker } = setup({ statuses: [500, 500] });
+  test("losing ownership before saving: nothing saved and nothing queued", async () => {
+    const { run, alerts, state, Log } = setup({ statuses: [500, 500] });
     await run();
-    const original = checker.alertStates;
-    assert.ok(original.size === 1);
-    // lose ownership right after the save of the 2nd check
-    const realIsOwner = state.owner;
-    let calls = 0;
-    Object.defineProperty(state, "owner", { get: () => (++calls <= 1 ? realIsOwner : false) });
+    state.owner = false;
     const r = await run();
-    assert.equal(r.saved, true);
-    assert.equal(r.alertSkipped, "not_owner");
+    assert.equal(r.skipped, "not_owner");
+    assert.equal(Log.store.length, 1);
     assert.deepEqual(alerts, []);
   });
+
+  test("DOWN and RECOVERED of one outage carry the same outage start (first failed check)", async () => {
+    const { run, store, Log } = setup({ statuses: [200, 500, 500, 500, 200] });
+    for (let i = 0; i < 5; i++) await run();
+    const firstDown = Log.store.find(l => l.messagetype === "down").timestamp.getTime();
+    assert.deepEqual(store.rows.map(r => [r.type, r.episodeStart.getTime()]), [["down", firstDown], ["recovered", firstDown]]);
+  });
+
+  test("after a restart in a long outage (more than 10 stored failures), RECOVERED still matches the original outage start", async () => {
+    const logs = [{ messagetype: "up", statusCode: 200, timestamp: new Date(1000) }];
+    for (let i = 0; i < 30; i++) logs.push({ messagetype: "down", statusCode: 503, timestamp: new Date(2000 + i * 20_000) });
+    const { run, store } = setup({ statuses: [503, 200], logs });
+    await run(); // restored as confirmed down: no new DOWN
+    assert.equal(store.rows.length, 0);
+    await run(); // recovered
+    assert.equal(store.rows.length, 1);
+    assert.equal(store.rows[0].type, "recovered");
+    assert.equal(store.rows[0].episodeStart.getTime(), 2000, "found the first failure of the outage, beyond the 10 replayed logs");
+  });
+
 });

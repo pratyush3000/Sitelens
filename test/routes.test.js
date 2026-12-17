@@ -53,7 +53,8 @@ function buildApp() {
   registerAdminRoutes(app, {
     dataCleanup: { getCleanupStats: () => ({ totalEntries: 0 }), cleanupData: async () => adminCalls.push("cleanup") },
     cleanupOrphanedData: async () => adminCalls.push("orphans"),
-    runAIVisibilityChecks: async () => adminCalls.push("ai")
+    runAIVisibilityChecks: async () => adminCalls.push("ai"),
+    getNotificationStats: async () => ({ pending: 2, sending: 0, sent: 7, failed: 1, expired: 0, oldestPendingAt: new Date(Date.now() - 90_000) })
   });
   return app;
 }
@@ -273,7 +274,7 @@ describe("monitoring and admin routes", () => {
   });
 
   describe("admin and cron endpoints", () => {
-    const adminEndpoints = [["GET", "/cleanup-stats"], ["POST", "/cleanup"], ["POST", "/cleanup-orphans"]];
+    const adminEndpoints = [["GET", "/cleanup-stats"], ["POST", "/cleanup"], ["POST", "/cleanup-orphans"], ["GET", "/admin/notifications"]];
 
     for (const [method, path] of adminEndpoints) {
       test(`${method} ${path} is disabled (503) when ADMIN_API_KEY is not set`, async () => {
@@ -292,6 +293,16 @@ describe("monitoring and admin routes", () => {
       const { status } = await call("POST", "/cleanup", { headers: { "x-admin-key": "admin-key-123" } });
       assert.equal(status, 200);
       assert.deepEqual(adminCalls, ["cleanup"]);
+    });
+
+    test("GET /admin/notifications returns outbox counts only (no addresses, websites or error texts)", async () => {
+      process.env.ADMIN_API_KEY = "admin-key-123";
+      const { status, body } = await call("GET", "/admin/notifications", { headers: { "x-admin-key": "admin-key-123" } });
+      assert.equal(status, 200);
+      assert.deepEqual(Object.keys(body).sort(), ["expired", "failed", "oldestPendingAgeMs", "pending", "sending", "sent"]);
+      assert.equal(body.pending, 2);
+      assert.equal(body.failed, 1);
+      assert.ok(body.oldestPendingAgeMs >= 90_000);
     });
 
     test("POST /trigger-ai-checks is disabled without CRON_API_KEY and does not run", async () => {

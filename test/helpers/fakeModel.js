@@ -1,12 +1,16 @@
 // In-memory stand-in for a Mongoose model. Supports the query shapes used by services/monitoringService.js:
 // find/findOne(...).sort().limit().lean(), deleteMany, new Model(data).save()
-// Filters support equality, RegExp, $in, $regex, $gt, $gte, $lte.
+// Filters support equality, RegExp, $or, $in, $regex, $gt, $gte, $lt, $lte.
 
 const time = v => new Date(v).getTime();
 const same = (a, b) => String(a) === String(b);
 
 export function matches(doc, filter = {}) {
   for (const [key, cond] of Object.entries(filter)) {
+    if (key === "$or") {
+      if (!cond.some(sub => matches(doc, sub))) return false;
+      continue;
+    }
     const value = doc[key];
     if (cond instanceof RegExp) {
       if (!cond.test(String(value ?? ""))) return false;
@@ -16,6 +20,7 @@ export function matches(doc, filter = {}) {
       if ("$gt" in cond && !(time(value) > time(cond.$gt))) return false;
       if ("$gte" in cond && !(time(value) >= time(cond.$gte))) return false;
       if ("$lte" in cond && !(time(value) <= time(cond.$lte))) return false;
+      if ("$lt" in cond && !(time(value) < time(cond.$lt))) return false;
     } else if (!same(cond, value)) {
       return false;
     }

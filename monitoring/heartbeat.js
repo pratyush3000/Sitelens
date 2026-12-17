@@ -36,6 +36,8 @@ export function createHeartbeat({
             inFlight: s.inFlight ?? 0,
             checksLastMinute: s.checksLastMinute ?? 0,
             maxLagMs: s.maxLagMs ?? 0,
+            // internal diagnostics only: stored in the database, never returned by the public /health endpoint
+            ...(s.notifications && { notifications: s.notifications }),
             dbConnected: true,
             commit: commit ? String(commit).slice(0, 12) : null
           }

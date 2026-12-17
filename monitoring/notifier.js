@@ -7,6 +7,7 @@ import { escapeHtml } from "../utils/security.js";
 import { CircuitBreaker } from "../utils/errorHandler.js";
 import { createSiteStatsReader } from "../utils/siteStatsQuery.js";
 import { gapThresholdFor, formatDuration } from "../utils/metrics.js";
+import { safeErrorText } from "./notificationQueue.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -90,6 +91,56 @@ export function buildReportBody(statsBySite, now) {
   return body;
 }
 
+const iso = d => new Date(d).toISOString();
+const ms = v => (typeof v === "number" ? `${v}ms` : "—");
+
+// Subject and text of one DOWN / RECOVERED alert. A RECOVERED alert whose DOWN alert was not delivered
+// (downOutcome "failed", "expired" or "missing") is written as a summary of the whole outage instead, so the reader
+// is never told about a recovery from an outage they did not hear about.
+export function alertEmail(row, { downOutcome } = {}) {
+  const site = row.website;
+  if (row.type === "down") {
+    return {
+      subject: `🚨 Website Down Alert: ${site}`,
+      pdfTitle: "Website Down Alert",
+      body: [
+        `ALERT: ${site} is DOWN.`,
+        `Detected: ${iso(row.detectedAt)}`,
+        `First failed check: ${iso(row.episodeStart)}`,
+        `Error: ${row.error || "Unknown error"}`,
+        `Response time: ${ms(row.responseTime)}`
+      ].join("\n")
+    };
+  }
+  const duration = formatDuration(Math.max(0, new Date(row.detectedAt).getTime() - new Date(row.episodeStart).getTime())) ?? "unknown";
+  if (downOutcome === "sent") {
+    return {
+      subject: `✅ Website Recovered: ${site}`,
+      pdfTitle: "Website Recovered",
+      body: [
+        `${site} is back UP.`,
+        `Recovered: ${iso(row.detectedAt)}`,
+        `Down since: ${iso(row.episodeStart)} (${duration})`,
+        `Response time: ${ms(row.responseTime)}`
+      ].join("\n")
+    };
+  }
+  const why = downOutcome === "expired" ? "it could not be delivered in time"
+    : downOutcome === "failed" ? "it could not be delivered"
+    : "SiteLens has no record of sending it";
+  return {
+    subject: `⚠️ Outage summary (now recovered): ${site}`,
+    pdfTitle: "Outage Summary",
+    body: [
+      `${site} was DOWN and has now recovered.`,
+      `Outage started: ${iso(row.episodeStart)}`,
+      `Recovered: ${iso(row.detectedAt)}`,
+      `Duration: ${duration}`,
+      `You did not receive a DOWN alert for this outage because ${why}.`
+    ].join("\n")
+  };
+}
+
 export function createNotifier({
   emailConfig,
   User,
@@ -104,58 +155,54 @@ export function createNotifier({
   reportMinute = 13,
   slowThreshold = 2000,
   checkIntervalMs = 20000,
+  emailTimeoutMs = 15000, // per mail-server step: connect, greeting, socket inactivity
   log = console
 }) {
   const breaker = new CircuitBreaker(3, 300000);
   const statsReader = createSiteStatsReader({ Log, slowThreshold, gapThresholdMs: gapThresholdFor(checkIntervalMs) });
   let transporter = null;
   const getTransport = () =>
-    (transporter ??= createTransport({ service: emailConfig.service, auth: { user: emailConfig.user, pass: emailConfig.pass } }));
+    (transporter ??= createTransport({
+      service: emailConfig.service,
+      auth: { user: emailConfig.user, pass: emailConfig.pass },
+      // Without these an unreachable mail server holds one send for 2 minutes (nodemailer defaults)
+      connectionTimeout: emailTimeoutMs,
+      greetingTimeout: emailTimeoutMs,
+      socketTimeout: emailTimeoutMs
+    }));
+
+  // Hand one email to the mail server; throws on failure
+  async function deliverEmail({ to, subject, body, attachments = [], pdfTitle }) {
+    await breaker.execute(async () => {
+      const pdf = await makePdf(body, pdfTitle);
+      await getTransport().sendMail({
+        from: `SiteLens Monitor <${emailConfig.user}>`,
+        to,
+        subject,
+        html: `<p>${escapeHtml(body).replace(/\n/g, "<br>")}</p>`,
+        attachments: [...attachments, { filename: "SiteLens_Report.pdf", content: pdf }]
+      });
+    });
+  }
 
   // Returns true when the email was handed to the mail server
   async function sendEmail({ to, subject, body, attachments = [], pdfTitle }) {
     if (!to) return false;
     try {
-      await breaker.execute(async () => {
-        const pdf = await makePdf(body, pdfTitle);
-        await getTransport().sendMail({
-          from: `SiteLens Monitor <${emailConfig.user}>`,
-          to,
-          subject,
-          html: `<p>${escapeHtml(body).replace(/\n/g, "<br>")}</p>`,
-          attachments: [...attachments, { filename: "SiteLens_Report.pdf", content: pdf }]
-        });
-      });
+      await deliverEmail({ to, subject, body, attachments, pdfTitle });
       return true;
     } catch (err) {
-      log.error?.(`❌ Email failed (${subject}): ${err.message}`);
+      log.error?.(`❌ Email failed (${subject}): ${safeErrorText(err)}`);
       return false;
     }
   }
 
-  async function notifySiteOwner(userId, site, transition, { ts, error, respTime }) {
-    const owner = await User.findById(userId).select("email").lean();
-    if (!owner?.email) {
-      log.warn?.(`⚠️ No owner email for ${site}; alert not sent`);
-      return false;
-    }
-    if (transition === "down") {
-      return sendEmail({
-        to: owner.email,
-        subject: `🚨 Website Down Alert: ${site}`,
-        body: `ALERT: ${site} is DOWN.\nTime: ${ts}\nError: ${error || "Unknown error"}\nResponse time: ${respTime}ms`,
-        pdfTitle: "Website Down Alert"
-      });
-    }
-    if (transition === "recovered") {
-      return sendEmail({
-        to: owner.email,
-        subject: `✅ Website Recovered: ${site}`,
-        body: `${site} is back UP.\nTime: ${ts}\nResponse time: ${respTime}ms`,
-        pdfTitle: "Website Recovered"
-      });
-    }
-    return false;
+  // Deliver one alert from the outbox (monitoring/notificationQueue.js). Throws on failure;
+  // err.permanent = true means retrying cannot help (the owner has no email address).
+  async function sendAlert(row, { downOutcome } = {}) {
+    const owner = await User.findById(row.userId).select("email").lean();
+    if (!owner?.email) throw Object.assign(new Error("site owner has no email address"), { permanent: true });
+    await deliverEmail({ to: owner.email, ...alertEmail(row, { downOutcome }) });
   }
 
   async function finish(userId, date, status, extra = {}) {
@@ -243,5 +290,5 @@ export function createNotifier({
     return summary;
   }
 
-  return { sendEmail, notifySiteOwner, runDailyReports };
+  return { sendEmail, sendAlert, runDailyReports };
 }

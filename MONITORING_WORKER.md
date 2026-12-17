@@ -6,16 +6,17 @@ service stays on Render Free. The worker runs on the smallest paid Render Backgr
 ## How it works
 
 ```
-                 ┌──────────────────────────── MongoDB Atlas ───────────────────────────┐
-                 │ sites   logs (TTL on expiresAt)   workerleases   workerstatus   dailyreports │
-                 └──────▲──────────────▲──────────────────▲──────────────▲──────────────▲──────┘
+                 ┌───────────────────────────────── MongoDB Atlas ─────────────────────────────────┐
+                 │ sites   logs (TTL)   workerleases   workerstatus   dailyreports   notifications │
+                 └──────▲──────────────▲──────────────────▲──────────────▲──────────────▲──────────┘
                         │              │                  │ lease        │ heartbeat    │ claim
   Web (Render Free)     │              │                  │              │              │
   server.js ── API ─────┘  /health reads workerstatus     │              │              │
                                                           │              │              │
   Worker (Render Background Worker)                       │              │              │
   worker.js → lease ──────────────────────────────────────┘              │              │
-            → scheduler (every 20s per site, ≤20 at once) → checker → logs + alerts       │
+            → scheduler (every 20s per site, ≤20 at once) → checker → logs + outbox       │
+            → alert sender (outbox → email, separate loop)                                │
             → heartbeat every 10s ──────────────────────────────────────┘              │
             → daily reports (one per user, own sites only) ────────────────────────────┘
 ```
@@ -30,9 +31,32 @@ service stays on Render Free. The worker runs on the smallest paid Render Backgr
 
   Because only the lease holder works, running both at once (for example during a rollout) never doubles checks
   or alerts.
-- **Alerts**: DOWN is sent after **2 consecutive** down checks (about 20–40 s after an outage starts). A single
-  successful check sends RECOVERED. Timeouts count as neither. The state is rebuilt from recent logs after a
-  restart, so restarts do not resend alerts.
+- **Alerts**: DOWN is detected after **2 consecutive** down checks (about 20–40 s after an outage starts). A single
+  successful check detects RECOVERED. Timeouts count as neither. The state is rebuilt from recent logs after a
+  restart (including the real start of a long outage), so restarts do not re-detect alerts.
+- **Alert outbox** (`notifications` collection, see `monitoring/notificationQueue.js`):
+  - A check never sends email. It adds one row to the outbox (a single insert) and finishes, so a slow or
+    unreachable mail server can never delay or skip checks.
+  - A separate loop in the lease holder sends queued alerts, oldest first, a few seconds after they are queued.
+    Each email gets 15 s per mail-server step (connect, greeting, idle socket) and 20 s in total.
+  - Failed sends are retried after 1, 2, 5 and 15 minutes; after 5 attempts the row is marked `failed`.
+    "Owner has no email address" is not retried. Error texts are stored without email addresses.
+  - **No duplicates**: each alert has a unique key = type + user + website + outage start (first failed check).
+    Re-detecting the same outage (restart, lease handover, a failed write retried on the next check) cannot queue
+    it twice. The row is written before the check's log, and the in-memory alert state only moves on once both are
+    stored, so a crash in between re-detects the same alert with the same key.
+  - **Order**: a RECOVERED email waits while the DOWN email of the same outage is still pending or being sent. If
+    that DOWN email failed, expired, or was never queued (outage started before this version), the RECOVERED
+    email is sent as an "Outage summary (now recovered)" that gives the start, end and duration and says the DOWN
+    alert was not received.
+    Waiting uses up no attempts: the RECOVERED email has its own 5 attempts once the DOWN email is settled.
+  - **Restarts**: unsent rows stay in MongoDB and the next lease holder sends them. A row left `sending` by a
+    process that died is taken over when its 60 s lock expires. Delivery is at-least-once: a crash after the mail
+    server accepted an email but before the row was marked `sent` sends it again (rare).
+  - Alerts older than 24 hours are marked `expired` instead of being sent. Rows delete themselves after 30 days.
+  - **Diagnostics** (internal only): counts by status (`pending`, `sending`, `sent`, `failed`, `expired`) are stored
+    in the `workerstatus` record and returned by `GET /admin/notifications` (header `x-admin-key`; disabled
+    without `ADMIN_API_KEY`). The public `/health` endpoint does not include them.
 - **Daily report**: one email per user, to the user's own address, covering only that user's sites over the
   last 24 hours. It is sent after `REPORT_HOUR:REPORT_MINUTE` **UTC**. A `dailyreports` record is claimed before
   sending, so a restart never sends the same report twice. The trade-off: a crash during sending, or a failed
@@ -170,6 +194,13 @@ cannot change their own password in the app yet; use `--reset-password` if they 
   slash-less form. Another port, path, path case or query is a different site and is never deleted. There is no
   more hostname fallback. When nothing matches, the response is `404 { success: false, removedSite: false }`
   (previously `200 { success: true }`). An invalid URL returns `400`.
+- **Alert emails go through the outbox.** They arrive a few seconds after detection instead of during the check.
+  The DOWN email now shows the time of the first failed check. A new `notifications` collection (with its
+  indexes) is created automatically on the first start; existing data is not changed.
+- **Dashboard refresh** keeps running after temporary errors (it shows "connection problem, retrying…"). A refresh
+  without an answer is given up after 15 s and tried again. Only a rejected login logs the user out: `401`, or
+  `403` with the message "Invalid or expired token" (what the API sends for an expired login). Any other `403`
+  does not. A network error while the page starts no longer deletes the saved login.
 
 ## Capacity and cost
 

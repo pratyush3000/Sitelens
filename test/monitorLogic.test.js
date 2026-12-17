@@ -193,17 +193,40 @@ describe("advanceAlertState (2 confirmations)", () => {
 });
 
 describe("restoreAlertState", () => {
-  const log = (messagetype, statusCode) => ({ messagetype, statusCode });
-  test("two stored down logs = confirmed down", () => {
-    assert.deepEqual(restoreAlertState([log("down", 500), log("down", 500), log("up", 200)]), { confirmed: "down", consecutiveDown: 2 });
+  const log = (messagetype, statusCode, t = 0) => ({ messagetype, statusCode, timestamp: new Date(t) });
+  test("two stored down logs = confirmed down, with the start of the outage", () => {
+    assert.deepEqual(restoreAlertState([log("down", 500, 3000), log("down", 500, 2000), log("up", 200, 1000)]),
+      { confirmed: "down", consecutiveDown: 2, downSince: new Date(2000) });
   });
   test("one stored down log after an up = pending", () => {
-    assert.deepEqual(restoreAlertState([log("down", 500), log("up", 200)]), { confirmed: "up", consecutiveDown: 1 });
+    assert.deepEqual(restoreAlertState([log("down", 500, 2000), log("up", 200, 1000)]), { confirmed: "up", consecutiveDown: 1, downSince: new Date(2000) });
   });
   test("no history = unknown", () => {
-    assert.deepEqual(restoreAlertState([]), { confirmed: null, consecutiveDown: 0 });
+    assert.deepEqual(restoreAlertState([]), { confirmed: null, consecutiveDown: 0, downSince: null });
   });
   test("stored 4xx counts as up", () => {
-    assert.deepEqual(restoreAlertState([log("down", 404)]), { confirmed: "up", consecutiveDown: 0 });
+    assert.deepEqual(restoreAlertState([log("down", 404)]), { confirmed: "up", consecutiveDown: 0, downSince: null });
+  });
+  test("timeouts inside an outage keep its start", () => {
+    const r = restoreAlertState([log("down", 500, 4000), log("warn", null, 3000), log("down", 500, 2000), log("up", 200, 1000)]);
+    assert.deepEqual(r, { confirmed: "down", consecutiveDown: 2, downSince: new Date(2000) });
+  });
+});
+
+describe("outage identity (episodeStart)", () => {
+  test("DOWN and RECOVERED of one outage share its start; the next outage gets a new start", () => {
+    let st;
+    const step = (a, t) => {
+      const r = advanceAlertState(st, a, { confirmations: 2, at: new Date(t) });
+      st = r.state;
+      return r.transition ? [r.transition, r.episodeStart.getTime()] : null;
+    };
+    assert.equal(step("down", 100), null);
+    assert.deepEqual(step("down", 120), ["down", 100]);
+    assert.equal(step("down", 140), null);
+    assert.equal(step(null, 160), null, "timeout");
+    assert.deepEqual(step("up", 180), ["recovered", 100]);
+    assert.equal(step("down", 200), null);
+    assert.deepEqual(step("down", 220), ["down", 200], "a new outage");
   });
 });

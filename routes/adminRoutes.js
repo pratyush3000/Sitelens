@@ -1,9 +1,9 @@
 import { requireApiKey } from "../utils/security.js";
 
 // Maintenance and cron endpoints. They are disabled unless their key is configured.
-//   ADMIN_API_KEY → header x-admin-key  (cleanup endpoints)
+//   ADMIN_API_KEY → header x-admin-key  (cleanup endpoints, alert outbox counts)
 //   CRON_API_KEY  → header x-cron-key   (external cron trigger, header unchanged from before)
-export function registerAdminRoutes(app, { dataCleanup, cleanupOrphanedData, runAIVisibilityChecks, logError, ERROR_LEVELS }) {
+export function registerAdminRoutes(app, { dataCleanup, cleanupOrphanedData, runAIVisibilityChecks, getNotificationStats, logError, ERROR_LEVELS }) {
   const requireAdmin = requireApiKey("ADMIN_API_KEY", "x-admin-key");
   const requireCron = requireApiKey("CRON_API_KEY", "x-cron-key");
   const log = (err, context) => logError?.(err, context, ERROR_LEVELS?.MEDIUM);
@@ -14,6 +14,25 @@ export function registerAdminRoutes(app, { dataCleanup, cleanupOrphanedData, run
     } catch (error) {
       log(error, { operation: "cleanupStats" });
       res.status(500).json({ error: "Failed to get cleanup stats" });
+    }
+  });
+
+  // Alert outbox counts (internal diagnostics). Counts only: no addresses, websites or error texts.
+  app.get("/admin/notifications", requireAdmin, async (req, res) => {
+    try {
+      if (!getNotificationStats) return res.status(503).json({ error: "Notification stats unavailable" });
+      const { pending = 0, sending = 0, sent = 0, failed = 0, expired = 0, oldestPendingAt = null } = await getNotificationStats();
+      res.json({
+        pending,
+        sending,
+        sent,
+        failed,
+        expired,
+        oldestPendingAgeMs: oldestPendingAt ? Math.max(0, Date.now() - new Date(oldestPendingAt).getTime()) : null
+      });
+    } catch (error) {
+      log(error, { operation: "notificationStats" });
+      res.status(500).json({ error: "Failed to get notification stats" });
     }
   });
 

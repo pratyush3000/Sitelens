@@ -83,36 +83,50 @@ export function getAlertTransition(previousState, nextState) {
 }
 
 // ------------------ Alert confirmation (Phase 1A) ------------------
-// state: { confirmed: "up" | "down" | null, consecutiveDown: number }
+// state: { confirmed: "up" | "down" | null, consecutiveDown: number, downSince: Date | null }
 // A DOWN alert is sent only after `confirmations` consecutive down checks; one up check recovers.
 // Inconclusive checks (alertState null, e.g. timeouts) change nothing.
-export function advanceAlertState(state, alertState, { confirmations = 2 } = {}) {
-  const current = { confirmed: state?.confirmed ?? null, consecutiveDown: state?.consecutiveDown ?? 0 };
+// downSince = time of the first down check of the current run of down checks. It identifies one outage: the DOWN
+// and RECOVERED notifications of the same outage share it (see monitoring/notificationQueue.js).
+// The result carries `episodeStart` (the outage's downSince) whenever there is a transition.
+export function advanceAlertState(state, alertState, { confirmations = 2, at = null } = {}) {
+  const current = {
+    confirmed: state?.confirmed ?? null,
+    consecutiveDown: state?.consecutiveDown ?? 0,
+    downSince: state?.downSince ?? null
+  };
   const needed = Math.max(1, confirmations);
 
   if (alertState === "down") {
     const consecutiveDown = current.consecutiveDown + 1;
+    const downSince = current.consecutiveDown === 0 || !current.downSince ? (at ? new Date(at) : null) : current.downSince;
     if (consecutiveDown >= needed && current.confirmed !== "down") {
-      return { state: { confirmed: "down", consecutiveDown }, transition: "down" };
+      return { state: { confirmed: "down", consecutiveDown, downSince }, transition: "down", episodeStart: downSince };
     }
-    return { state: { confirmed: current.confirmed, consecutiveDown }, transition: null };
+    return { state: { confirmed: current.confirmed, consecutiveDown, downSince }, transition: null, episodeStart: null };
   }
 
   if (alertState === "up") {
-    const transition = current.confirmed === "down" ? "recovered" : null;
-    return { state: { confirmed: "up", consecutiveDown: 0 }, transition };
+    const recovered = current.confirmed === "down";
+    return {
+      state: { confirmed: "up", consecutiveDown: 0, downSince: null },
+      transition: recovered ? "recovered" : null,
+      episodeStart: recovered ? current.downSince : null
+    };
   }
 
-  return { state: current, transition: null };
+  return { state: current, transition: null, episodeStart: null };
 }
 
 // Rebuild the alert state after a restart from the most recent logs (newest first).
 // Replays them oldest → newest so a single stored down log is "pending", not yet confirmed.
+// If every replayed log is part of the current run of down checks, downSince may be later than the real start of the
+// outage (the run began before the oldest log given); the checker then looks the real start up (see checker.js).
 export function restoreAlertState(recentLogsNewestFirst = [], { confirmations = 2 } = {}) {
-  let state = { confirmed: null, consecutiveDown: 0 };
+  let state = { confirmed: null, consecutiveDown: 0, downSince: null };
   const replay = [...recentLogsNewestFirst].reverse();
   for (const log of replay) {
-    state = advanceAlertState(state, alertStateFromLog(log), { confirmations }).state;
+    state = advanceAlertState(state, alertStateFromLog(log), { confirmations, at: log.timestamp ?? null }).state;
   }
   return state;
 }
