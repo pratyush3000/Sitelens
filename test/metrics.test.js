@@ -17,7 +17,10 @@ const at = min => new Date(T0 + min * MIN);
 const up = (min, responseTime = 100, extra = {}) => ({ timestamp: at(min), messagetype: "up", success: true, statusCode: 200, responseTime, ...extra });
 const s503 = (min, extra = {}) => ({ timestamp: at(min), messagetype: "down", success: false, statusCode: 503, errorType: "server_error", error: "HTTP 503", responseTime: 67, ...extra });
 const netFail = min => ({ timestamp: at(min), messagetype: "down", success: false, errorType: "down", error: "connect ECONNREFUSED", responseTime: 5 });
+// a timeout as stored by older versions ("warn": inconclusive)
 const timeout = min => ({ timestamp: at(min), messagetype: "warn", success: false, errorType: "timeout", error: "Check timed out after 15000ms", responseTime: 15000 });
+// a timeout as stored now (no answer within the deadline = failed check)
+const hang = min => ({ timestamp: at(min), messagetype: "down", success: false, errorType: "timeout", error: "Check timed out after 15000ms (no answer to the GET request: connection, TLS or response headers stalled)", responseTime: 15000, rating: "concerning" });
 const page404 = min => ({ timestamp: at(min), messagetype: "warn", success: false, statusCode: 404, errorType: "client_error", responseTime: 80 });
 const blocked = min => ({ timestamp: at(min), messagetype: "up", success: true, statusCode: 403, errorType: "blocked", responseTime: 120 });
 // 24-hour window ending at `nowMin`
@@ -29,13 +32,36 @@ const every20s = (fromMin, toMin, make) => {
 };
 
 describe("check classes (one rule set everywhere)", () => {
-  test("5xx and connection failures are outages; 2xx/3xx, 401/403 and 4xx pages are available; timeouts are inconclusive", () => {
+  test("5xx, connection failures and timeouts are outages; 2xx/3xx, 401/403 and 4xx pages are available; old \"warn\" timeouts are inconclusive", () => {
+    assert.equal(classifyLog(hang(0)), OUTAGE);
     assert.equal(classifyLog(s503(0)), OUTAGE);
     assert.equal(classifyLog(netFail(0)), OUTAGE);
     assert.equal(classifyLog(up(0)), AVAILABLE);
     assert.equal(classifyLog(blocked(0)), AVAILABLE);
     assert.equal(classifyLog(page404(0)), AVAILABLE);
     assert.equal(classifyLog(timeout(0)), INCONCLUSIVE);
+  });
+});
+
+describe("hanging site (no answer within the check deadline)", () => {
+  test("a hanging site is down: downtime, one incident with the timeout as its error, recovery on the next answer", () => {
+    const s = computeSiteStatsFromLogs([...every20s(0, 10, m => up(m)), ...every20s(10 + 1 / 3, 20, hang), ...every20s(20 + 1 / 3, 30, m => up(m))], win(30));
+    assert.equal(s.totalIncidents, 1);
+    const [inc] = s.incidents;
+    assert.equal(inc.failedChecks, 30);
+    assert.equal(inc.ongoing, false);
+    assert.equal(inc.recoveredAt.getTime(), at(20 + 1 / 3).getTime());
+    assert.match(inc.error, /^Check timed out after 15000ms/);
+    assert.ok(Math.abs(s.downMs - 10 * MIN) < 1000, `about 10 minutes of downtime (${s.downMs} ms)`);
+    assert.equal(s.unknownMs, 0, "a timeout is observed time, not a monitoring gap");
+    assert.equal(s.averageResponseTime, 100, "timeouts are not averaged into response times");
+    assert.equal(s.slowRequests, 0);
+  });
+
+  test("old stored timeouts keep their old meaning (inconclusive) next to new ones", () => {
+    const s = computeSiteStatsFromLogs([up(0), timeout(1), timeout(2), up(3), hang(4), hang(5), up(6)], win(7));
+    assert.equal(s.totalIncidents, 1, "only the new timeouts form an incident");
+    assert.equal(s.inconclusiveChecks, 2);
   });
 });
 

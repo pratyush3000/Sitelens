@@ -1,7 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeUrl, exactUrlForms, classifyCheckResult, alertStateFromLog, getAlertTransition, advanceAlertState, restoreAlertState } from "../utils/monitorLogic.js";
+import { normalizeUrl, exactUrlForms, classifyCheckResult, alertStateFromLog, getAlertTransition, advanceAlertState, restoreAlertState, safeErrorMessage } from "../utils/monitorLogic.js";
 
 describe("HTTP status classification", () => {
   const cases = [
@@ -32,13 +32,24 @@ describe("HTTP status classification", () => {
     }
   });
 
-  test("timeouts are inconclusive (no alert state)", () => {
-    for (const error of [{ code: "ECONNABORTED", message: "timeout of 10000ms exceeded" }, { code: "ETIMEDOUT", message: "x" }]) {
+  test("timeouts (no answer within the deadline) are failed checks", () => {
+    for (const error of [
+      { code: "ECONNABORTED", message: "timeout of 10000ms exceeded" },
+      { code: "ETIMEDOUT", message: "x" },
+      { message: "Check timed out after 15000ms (no answer to the GET request: connection, TLS or response headers stalled)" }
+    ]) {
       const r = classifyCheckResult({ error });
       assert.equal(r.errorType, "timeout");
-      assert.equal(r.messagetype, "warn");
-      assert.equal(r.alertState, null);
+      assert.equal(r.messagetype, "down");
+      assert.equal(r.success, false);
+      assert.equal(r.alertState, "down");
     }
+  });
+
+  test("error text is stored without credentials or query strings, on one short line", () => {
+    assert.equal(safeErrorMessage(new Error("failed https://bob:s3cret@site.test/a?token=abc\nnext")), "failed https://site.test/a?… next");
+    assert.equal(safeErrorMessage("connect ECONNREFUSED 127.0.0.1:443"), "connect ECONNREFUSED 127.0.0.1:443");
+    assert.ok(safeErrorMessage("x".repeat(1000)).length <= 300);
   });
 
   test("DNS / connection failures are downtime", () => {
@@ -144,8 +155,8 @@ describe("alert transition logic", () => {
     assert.equal(getAlertTransition(null, "down"), "down");
   });
 
-  test("timeouts and 4xx do not trigger or clear a down alert", () => {
-    assert.equal(getAlertTransition("up", classifyCheckResult({ error: { code: "ECONNABORTED" } }).alertState), null);
+  test("4xx does not trigger or clear a down alert; a timeout counts as down", () => {
+    assert.equal(classifyCheckResult({ error: { code: "ECONNABORTED" } }).alertState, "down");
     assert.equal(getAlertTransition("up", classifyCheckResult({ statusCode: 404 }).alertState), null);
   });
 
@@ -153,7 +164,8 @@ describe("alert transition logic", () => {
     assert.equal(alertStateFromLog({ messagetype: "down" }), "down");
     assert.equal(alertStateFromLog({ messagetype: "up" }), "up");
     assert.equal(alertStateFromLog({ messagetype: "warn", errorType: "client_error" }), "up");
-    assert.equal(alertStateFromLog({ messagetype: "warn", errorType: "timeout" }), null);
+    assert.equal(alertStateFromLog({ messagetype: "warn", errorType: "timeout" }), null, "timeout stored by an older version");
+    assert.equal(alertStateFromLog({ messagetype: "down", errorType: "timeout" }), "down", "timeout stored now");
     assert.equal(alertStateFromLog(null), null);
     // still down after restart → no duplicate alert
     assert.equal(getAlertTransition(alertStateFromLog({ messagetype: "down" }), "down"), null);

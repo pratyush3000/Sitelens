@@ -3,14 +3,17 @@
 //
 // - HEAD first; if the server rejects HEAD (>= 400) or HEAD fails, a GET is sent as a stream and closed as soon as
 //   the headers arrive, so the body is never downloaded. Response time is time-to-headers.
-// - The whole check (HTTP + DNS) shares one deadline (checkTimeoutMs). Hitting it is recorded as a timeout.
+// - The whole check (HTTP + DNS) shares one deadline (checkTimeoutMs). Hitting it (connection, TLS handshake or
+//   response headers stalled) is a failed check (errorType "timeout"), confirmed like any other failure: two in a row
+//   send a DOWN alert. The abort closes the request and its socket. If HEAD has not answered after a third of the
+//   budget, a GET runs next to it and the first answer wins (see probe()).
 // - If the caller aborts (lease lost, site removed, shutdown) the check is dropped: nothing is saved and no alert is sent.
 // - Before saving, the site must still exist and this process must still own the monitoring lease.
 import axios from "axios";
 import dns from "dns";
 import sslChecker from "ssl-checker";
 
-import { classifyCheckResult, advanceAlertState, restoreAlertState, alertStateFromLog } from "../utils/monitorLogic.js";
+import { classifyCheckResult, advanceAlertState, restoreAlertState, alertStateFromLog, safeErrorMessage } from "../utils/monitorLogic.js";
 import { PERFORMANCE_THRESHOLDS } from "../config.js";
 import { realClock } from "./lease.js";
 
@@ -36,8 +39,10 @@ export function evaluateResponse({ responseTime = 0, statusCode = 0 }) {
   return "excellent";
 }
 
-function timeoutError(ms) {
-  const err = new Error(`Check timed out after ${ms}ms`);
+function timeoutError(ms, stage) {
+  const which = { HEAD: "the HEAD request", GET: "the GET request", "HEAD+GET": "the HEAD or GET request" }[stage];
+  const waiting = which ? ` (no answer to ${which}: connection, TLS or response headers stalled)` : "";
+  const err = new Error(`Check timed out after ${ms}ms${waiting}`);
   err.code = "ETIMEDOUT";
   return err;
 }
@@ -63,36 +68,85 @@ async function defaultSslLookup(hostname) {
 }
 
 // Probe a URL. Returns { statusCode, responseTime, method }. Throws on network errors / abort.
-export async function probe(url, { http = axios.request, signal, clock = realClock } = {}) {
-  let headError = null;
-  let start = clock.now();
-  try {
-    const head = await http({ method: "HEAD", url, signal, headers: REQUEST_HEADERS, validateStatus: () => true, maxRedirects: 5 });
-    if (head.status < 400) return { statusCode: head.status, responseTime: Math.round(clock.now() - start), method: "HEAD" };
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    headError = err;
-  }
+// HEAD first. If HEAD has not answered after headTimeoutMs, a GET is started next to it (HEAD keeps running) and the
+// first usable answer wins: a server that hangs on HEAD but answers GET is not reported as down, and a slow site that
+// answers HEAD late still has the caller's whole deadline. If HEAD fails or is rejected (>= 400), the GET decides.
+// progress.stage tells the caller which request(s) were waiting when the deadline hit.
+export async function probe(url, { http = axios.request, signal, clock = realClock, headTimeoutMs = null, progress = {} } = {}) {
+  const head = new AbortController();
+  const get = new AbortController();
+  const withCaller = own => (signal ? AbortSignal.any([signal, own.signal]) : own.signal);
+  const headStart = clock.now();
+  let getPromise = null;
+  let headPending = true;
 
   // Many servers reject HEAD: confirm with a GET, but stop reading as soon as the headers arrive
-  start = clock.now();
-  const res = await http({
-    method: "GET",
-    url,
-    signal,
-    headers: REQUEST_HEADERS,
-    validateStatus: () => true,
-    maxRedirects: 5,
-    responseType: "stream",
-    decompress: false
+  const runGet = () => {
+    if (!getPromise) {
+      progress.stage = headPending ? "HEAD+GET" : "GET";
+      const getStart = clock.now();
+      getPromise = http({
+        method: "GET",
+        url,
+        signal: withCaller(get),
+        headers: REQUEST_HEADERS,
+        validateStatus: () => true,
+        maxRedirects: 5,
+        responseType: "stream",
+        decompress: false
+      }).then(res => {
+        const responseTime = Math.round(clock.now() - getStart);
+        try {
+          res.data?.destroy?.();
+        } catch {
+          // ignore
+        }
+        return { statusCode: res.status, responseTime, method: "GET" };
+      });
+      getPromise.catch(() => {}); // handled where it is awaited
+    }
+    return getPromise;
+  };
+
+  const headOk = h => Boolean(h.res) && h.res.status < 400;
+  progress.stage = "HEAD";
+  const headDone = http({ method: "HEAD", url, signal: withCaller(head), headers: REQUEST_HEADERS, validateStatus: () => true, maxRedirects: 5 })
+    .then(res => ({ res, responseTime: Math.round(clock.now() - headStart) }), err => ({ err }))
+    .then(h => {
+      headPending = false;
+      if (getPromise && !headOk(h) && !signal?.aborted) progress.stage = "GET"; // only the GET can still answer
+      return h;
+    });
+  const headResult = h => ({ statusCode: h.res.status, responseTime: h.responseTime, method: "HEAD" });
+
+  let hedgeTimer = null;
+  const hedge = new Promise(resolve => {
+    if (headTimeoutMs > 0) hedgeTimer = clock.setTimeout(() => resolve("hedge"), headTimeoutMs);
   });
-  const responseTime = Math.round(clock.now() - start);
   try {
-    res.data?.destroy?.();
-  } catch {
-    // ignore
+    let first = await Promise.race([headDone, hedge]);
+    if (first === "hedge") {
+      // HEAD is slow: run a GET next to it, first usable answer wins
+      const viaGet = runGet().then(g => ({ get: g }), err => ({ getErr: err }));
+      first = await Promise.race([headDone, viaGet]);
+      if (first.get) return first.get;
+      if (first.getErr) {
+        if (signal?.aborted) throw first.getErr;
+        const h = await headDone; // the GET failed: HEAD may still answer
+        if (headOk(h)) return headResult(h);
+        throw first.getErr;
+      }
+      // HEAD finished first (handled below)
+    }
+    if (headOk(first)) return headResult(first);
+    if (first.err && signal?.aborted) throw first.err;
+    return await runGet();
+  } finally {
+    if (hedgeTimer !== null) clock.clearTimeout(hedgeTimer);
+    // the request that was not used is cancelled (a finished request is not affected)
+    head.abort(new Error("probe finished"));
+    get.abort(new Error("probe finished"));
   }
-  return { statusCode: res.status, responseTime, method: "GET", headError };
 }
 
 export function createChecker({
@@ -153,14 +207,15 @@ export function createChecker({
     let requestError = null;
     let dnsResolutionTime = null;
     const started = clock.now();
+    const progress = {}; // which request was waiting when the deadline hit
 
     try {
       try {
-        const r = await probe(website, { http, signal: combined, clock });
+        const r = await probe(website, { http, signal: combined, clock, headTimeoutMs: Math.floor(checkTimeoutMs / 3), progress });
         statusCode = r.statusCode;
         responseTime = r.responseTime;
       } catch (err) {
-        requestError = deadline.signal.aborted && !signal.aborted ? timeoutError(checkTimeoutMs) : err;
+        requestError = deadline.signal.aborted && !signal.aborted ? timeoutError(checkTimeoutMs, progress.stage) : err;
         responseTime = Math.round(clock.now() - started);
       }
       if (signal.aborted) return { skipped: signal.reason?.reason || "aborted" };
@@ -196,7 +251,7 @@ export function createChecker({
       timestamp: new Date()
     };
     if (result.errorType) logData.errorType = result.errorType;
-    if (requestError) logData.error = requestError.message || String(requestError);
+    if (requestError) logData.error = safeErrorMessage(requestError);
     else if (statusCode >= 400) logData.error = `HTTP ${statusCode}`;
     if (typeof dnsResolutionTime === "number") logData.dnsResolutionTime = dnsResolutionTime;
     if (statusCode !== null) {

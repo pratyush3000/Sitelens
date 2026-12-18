@@ -38,7 +38,8 @@ const KINDS = {
   s503: r => ({ messagetype: "down", success: false, statusCode: 503, errorType: "server_error", error: "HTTP 503", responseTime: Math.round(30 + r() * 90), rating: "critical" }),
   s500: () => ({ messagetype: "down", success: false, statusCode: 500, errorType: "server_error", error: "HTTP 500", responseTime: 70 }),
   net: () => ({ messagetype: "down", success: false, errorType: "down", error: "connect ECONNREFUSED", responseTime: 3 }),
-  timeout: () => ({ messagetype: "warn", success: false, errorType: "timeout", error: "Check timed out after 15000ms", responseTime: 15000 }),
+  timeout: () => ({ messagetype: "warn", success: false, errorType: "timeout", error: "Check timed out after 15000ms", responseTime: 15000 }), // stored by older versions
+  hang: () => ({ messagetype: "down", success: false, errorType: "timeout", error: "Check timed out after 15000ms (no answer to the GET request: connection, TLS or response headers stalled)", responseTime: 15000, rating: "concerning" }),
   page404: () => ({ messagetype: "warn", success: false, statusCode: 404, errorType: "client_error", error: "HTTP 404", responseTime: 90 }),
   legacy404: () => ({ messagetype: "down", success: false, statusCode: 404, responseTime: 90 }) // old log without errorType
 };
@@ -95,7 +96,9 @@ describe("site statistics: MongoDB aggregation equals the in-memory calculation"
       // worker shut down 2 hours ago
       ...history(r, { userId: u1, website: "https://worker-stopped.test/", fromMin: -1500, toMin: -120, kinds: ["up"], pDown: 0, mix: false }),
       // another user, same URL as u1
-      ...history(r, { userId: u2, website: "https://mixed.test/", fromMin: -1440, toMin: 0, kinds: ["s503"], pDown: 0, mix: false })
+      ...history(r, { userId: u2, website: "https://mixed.test/", fromMin: -1440, toMin: 0, kinds: ["s503"], pDown: 0, mix: false }),
+      // timeouts as stored now (failed checks) mixed with answers, old "warn" timeouts and 503s, with gaps
+      ...history(r, { userId: u1, website: "https://hangs.test/", fromMin: -3 * 1440, toMin: 0, kinds: ["up", "up", "hang", "hang", "timeout", "s503"], pDown: 0, mix: false, pGap: 0.002 })
     ];
     // insert in random order: the calculation must not depend on insertion order
     for (let i = logs.length - 1; i > 0; i--) {

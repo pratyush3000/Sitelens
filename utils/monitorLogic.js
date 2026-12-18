@@ -41,7 +41,8 @@ export function exactUrlForms(input) {
 }
 
 // ------------------ HTTP result classification ------------------
-// alertState: "down" = genuine downtime, "up" = site reachable, null = inconclusive (keeps previous state)
+// alertState: "down" = genuine downtime (5xx, connection failure, timeout), "up" = site reachable,
+// null = inconclusive (keeps previous state)
 // available: whether the check counts towards uptime
 export function classifyCheckResult({ statusCode = null, error = null } = {}) {
   if (typeof statusCode === "number") {
@@ -59,14 +60,30 @@ export function classifyCheckResult({ statusCode = null, error = null } = {}) {
     return { messagetype: "down", errorType: "server_error", success: false, available: false, alertState: "down" };
   }
 
+  // No answer within the check deadline (connection, TLS handshake or response headers stalled, or a site that
+  // accepts connections and never responds): a failed check, like a refused connection. It counts towards the
+  // DOWN confirmation (2 consecutive failed checks) and as downtime. Logs stored by older versions recorded timeouts
+  // as "warn" (inconclusive); those keep their old meaning.
   const msg = (error?.message || "").toLowerCase();
-  if (error?.code === "ECONNABORTED" || error?.code === "ETIMEDOUT" || msg.includes("timeout")) {
-    return { messagetype: "warn", errorType: "timeout", success: false, available: false, alertState: null };
+  if (error?.code === "ECONNABORTED" || error?.code === "ETIMEDOUT" || msg.includes("timeout") || msg.includes("timed out")) {
+    return { messagetype: "down", errorType: "timeout", success: false, available: false, alertState: "down" };
   }
   return { messagetype: "down", errorType: "down", success: false, available: false, alertState: "down" };
 }
 
-// Recover the alert state from the most recent stored log (used after a restart)
+// Error text that is safe to store and show: no user:password@ in URLs, no query strings (they can carry tokens),
+// one line, at most 300 characters
+export function safeErrorMessage(error) {
+  const raw = typeof error === "string" ? error : error?.message || String(error ?? "");
+  const clean = raw
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, "$1")
+    .replace(/(\/\/[^\s?#]*)\?[^\s#]*/g, "$1?…")
+    .replace(/\s+/g, " ")
+    .trim();
+  return clean.length > 300 ? `${clean.slice(0, 299)}…` : clean;
+}
+
+// Recover the alert state from the most recent stored log (used after a restart). Old "warn" timeout logs: null.
 export function alertStateFromLog(log) {
   if (!log) return null;
   const isClientError = log.errorType === "client_error" || (log.statusCode >= 400 && log.statusCode < 500);
@@ -85,7 +102,7 @@ export function getAlertTransition(previousState, nextState) {
 // ------------------ Alert confirmation (Phase 1A) ------------------
 // state: { confirmed: "up" | "down" | null, consecutiveDown: number, downSince: Date | null }
 // A DOWN alert is sent only after `confirmations` consecutive down checks; one up check recovers.
-// Inconclusive checks (alertState null, e.g. timeouts) change nothing.
+// Inconclusive checks (alertState null) change nothing.
 // downSince = time of the first down check of the current run of down checks. It identifies one outage: the DOWN
 // and RECOVERED notifications of the same outage share it (see monitoring/notificationQueue.js).
 // The result carries `episodeStart` (the outage's downSince) whenever there is a transition.

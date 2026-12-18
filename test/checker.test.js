@@ -86,7 +86,8 @@ describe("probe against a real local server", () => {
     assert.ok(Date.now() - started < 2000, "returned promptly");
     assert.equal(r.saved, true);
     assert.equal(r.logData.errorType, "timeout");
-    assert.equal(r.logData.messagetype, "warn");
+    assert.equal(r.logData.messagetype, "down");
+    assert.equal(r.logData.success, false);
   });
 
   test("an aborted check (lease lost / shutdown) cancels the request and saves nothing", async () => {
@@ -232,18 +233,22 @@ describe("checker: alert confirmation", () => {
     assert.deepEqual(alerts, []);
   });
 
-  test("network errors count as down; timeouts are inconclusive", async () => {
+  test("network errors and timeouts count as down; two in a row confirm DOWN, one answer recovers", async () => {
     const timeout = Object.assign(new Error("timeout of 1ms exceeded"), { code: "ECONNABORTED" });
     const refused = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
     // each failing check consumes two entries: HEAD throws, then the GET fallback throws
-    const { run, alerts, Log } = setup({ statuses: [refused, refused, timeout, timeout, refused, refused, timeout, timeout, 200] });
-    await run(); // down 1
-    await run(); // timeout: inconclusive, does not reset the count
+    const { run, alerts, Log } = setup({ statuses: [timeout, timeout, 200, refused, refused, timeout, timeout, timeout, timeout, 200] });
+    await run(); // timeout: down 1
     assert.deepEqual(alerts, []);
-    await run(); // down 2 -> confirmed
+    await run(); // up: count reset
+    await run(); // refused: down 1
+    assert.deepEqual(alerts, [], "a single failed check sends nothing");
+    await run(); // timeout: down 2 -> confirmed
     assert.deepEqual(alerts, ["down"]);
-    await run(); // timeout during outage: nothing
     assert.equal(Log.store.at(-1).errorType, "timeout");
+    assert.equal(Log.store.at(-1).messagetype, "down");
+    await run(); // timeout during the outage: no second DOWN
+    assert.deepEqual(alerts, ["down"]);
     await run(); // up
     assert.deepEqual(alerts, ["down", "recovered"]);
   });

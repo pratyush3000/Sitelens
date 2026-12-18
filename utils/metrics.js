@@ -2,16 +2,17 @@
 // the timeframe report (and its PDF) and the daily report email.
 //
 // Every check is put in one of three classes (the same rules everywhere):
-//   OUTAGE        "down" that is not a 4xx: HTTP 5xx, DNS or connection failure. Starts or continues an incident.
+//   OUTAGE        "down" that is not a 4xx: HTTP 5xx, DNS or connection failure, no answer within the check deadline
+//                 (timeout). Starts or continues an incident.
 //   AVAILABLE     the site answered: "up" (2xx/3xx, 401/403 blocked), success === true, or a 4xx page error.
 //                 Ends an incident.
-//   INCONCLUSIVE  anything else (timeouts). Neither starts nor ends an incident.
+//   INCONCLUSIVE  anything else: timeouts stored by older versions as "warn". Neither starts nor ends an incident.
 // "Successful" checks (used for response times and slow requests): messagetype "up" or success === true.
 //
 // Time-based uptime, with monitoring gaps kept apart:
 //   monitored period = from the window start (if the site was already monitored before it) or from the first
 //   check inside the window, until now. Time before monitoring started is not part of it.
-//   Each check vouches for the site's state (the last decisive class; timeouts keep the previous one) only for a
+//   Each check vouches for the site's state (the last decisive class; inconclusive checks keep the previous one) only for a
 //   grace period: gapThresholdFor(interval) = 3 check intervals, at least 60 s. Any longer stretch without a check
 //   (worker stopped or restarting, service asleep, database unreachable...) is UNKNOWN time, never up or down time.
 //   up + down + unknown = monitored period, and   uptime % = up / (up + down)   (observed time only).
@@ -118,7 +119,7 @@ export function summarizeLogs(logs, { slowThreshold = 2000, now = new Date(), ma
   const nowMs = new Date(now).getTime();
   const all = [];
   let current = null;
-  let state = null; // last decisive class so far (timeouts keep it)
+  let state = null; // last decisive class so far (inconclusive checks keep it)
   for (let i = 0; i < sorted.length; i++) {
     const log = sorted[i];
     const cls = classifyLog(log);
