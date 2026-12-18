@@ -312,6 +312,121 @@ describe("expired or invalid login, with the real server check", () => {
   });
 });
 
+describe("site details: one set of figures for the chosen timeframe", () => {
+  const USER = "cccccccccccccccccccccccc";
+  const SITE = "https://shop.example/";
+  const ago = m => new Date(Date.now() - m * 60_000);
+  let server, origin;
+  const seen = [];
+
+  before(async () => {
+    process.env.JWT_SECRET = "dashboard-test-secret-".padEnd(48, "z");
+    const logs = [];
+    for (let m = 3 * 24 * 60; m >= 0; m -= 30) {
+      const down = m >= 2 * 24 * 60 && m < 2 * 24 * 60 + 90; // one 90-minute outage two days ago
+      logs.push({ userId: USER, website: SITE, messagetype: down ? "down" : "up", success: !down, statusCode: down ? 503 : 200,
+        errorType: down ? "server_error" : undefined, responseTime: down ? 900 : 120, rating: "excellent", sslExpiryDays: 80, dnsResolutionTime: 7, timestamp: ago(m) });
+    }
+    const app = express();
+    app.use((req, res, next) => { seen.push(req.url); next(); });
+    const service = createMonitoringService({ Log: createFakeModel(logs), Site: createFakeModel([{ userId: USER, website: SITE }]) });
+    registerMonitoringRoutes(app, { service, authenticateToken, addSite: async () => ({ success: true }), removeSite: async () => ({ success: true }) });
+    app.use((req, res) => res.json({ success: true, history: [], monitors: [], user: { username: "carol" } }));
+    server = await new Promise(r => { const s = app.listen(0, "127.0.0.1", () => r(s)); });
+    origin = `http://127.0.0.1:${server.address().port}`;
+  });
+  after(() => { server.closeAllConnections(); server.close(); });
+
+  const until = async fn => {
+    for (let i = 0; i < 300 && !fn(); i++) await new Promise(r => setTimeout(r, 10));
+    assert.ok(fn(), "condition not reached");
+  };
+  const count = (text, part) => text.split(part).length - 1;
+
+  async function openDetails() {
+    const b = browser({ token: generateToken(USER), origin });
+    await until(() => b.intervals.size === 1);
+    seen.length = 0;
+    b.run(`showDrawer(${JSON.stringify(SITE)})`);
+    await until(() => /Uptime \(24h\)/.test(b.get("siteStats").innerHTML) && /outage|No outages/.test(b.get("incidentTimeline").innerHTML));
+    return b;
+  }
+
+  test("no repeated figures: the old report cards are gone; cards, coverage, chart and timeline remain", async () => {
+    const b = await openDetails();
+    const page = b.get("drawerContent").innerHTML;
+    const cards = b.get("siteStats").innerHTML;
+    assert.doesNotMatch(page, /Timeframe Report|reportSummary/);
+    for (const label of ["Uptime (24h)", "Avg Response", "Min / Max", "Incidents", "Up / Down / Unknown (24h)", "Server Errors", "Slow Requests", "SSL", "DNS Time (24h)"]) {
+      assert.equal(count(cards, label + "<"), 1, label + " shown exactly once");
+    }
+    assert.match(page, /data-range="24h"[\s\S]*data-range="7d"[\s\S]*data-range="30d"[\s\S]*Download PDF/, "timeframe selector and PDF button");
+    assert.match(page, /latencyChart/, "response time chart");
+    assert.match(page, /incidentTimeline/, "incident timeline");
+    assert.match(b.get("siteCoverage").innerHTML, /Monitored for/, "monitoring coverage");
+    assert.ok(seen.some(u => u.startsWith("/api/report/") && u.endsWith("range=24h")));
+    assert.ok(seen.some(u => u.startsWith("/api/incidents/") && u.endsWith("range=24h")));
+  });
+
+  test("changing the timeframe updates the cards, coverage, incident timeline and the PDF range", async () => {
+    const b = await openDetails();
+    assert.match(b.get("incidentTimeline").innerHTML, /No outages in the last 24 hours/);
+    assert.match(b.get("siteStats").innerHTML, /Incidents<\/div><div class="drawer-stat-value">0</);
+    seen.length = 0;
+    await b.run("loadSiteReport(currentDrawerSite, '7d')");
+    await until(() => /last 7 days/.test(b.get("incidentTimeline").innerHTML));
+    const cards = b.get("siteStats").innerHTML;
+    assert.match(cards, /Uptime \(7d\)/);
+    assert.match(cards, /Incidents<\/div><div class="drawer-stat-value">1</, "the outage of two days ago is counted");
+    assert.match(b.get("incidentTimeline").innerHTML, /1 outage in the last 7 days/);
+    assert.match(b.get("siteCoverage").innerHTML, /Monitored for .* of the last 7 days/, "only 3 of the 7 days were monitored");
+    assert.ok(seen.includes(`/api/report/${encodeURIComponent(SITE)}?range=7d`));
+    assert.ok(seen.includes(`/api/incidents/${encodeURIComponent(SITE)}?range=7d`));
+    assert.equal(b.run("getCurrentReportRange()"), "7d", "the PDF button downloads the chosen timeframe");
+  });
+
+  test("the chart says it shows the latest checks, not the chosen timeframe; the selected button is marked", async () => {
+    const b = await openDetails();
+    const page = b.get("drawerContent").innerHTML;
+    assert.match(page, /Response Time · latest \d+ checks/);
+    assert.match(page, /not a 24h, 7d or 30d trend and does not change with the timeframe/);
+    assert.match(page, /data-range="24h"[^>]*|aria-pressed="true" data-range="24h"/);
+    assert.match(page, /aria-pressed="true" data-range="24h"/);
+    assert.match(page, /aria-pressed="false" data-range="7d"/);
+  });
+
+  test("an answer for an earlier choice that arrives late does not replace the current one", async () => {
+    const answers = {};
+    const b = browser({ routes: {
+      ...me,
+      "/stats": () => ({ status: 200, body: { [SITE]: { hasData: true, latencyHistory: [], sslExpiryDays: 80, avgDnsTime: 7 } } }),
+      [`/api/report/${encodeURIComponent(SITE)}`]: () => new Promise(r => { answers.report = answers.report || []; answers.report.push(r); }),
+      [`/api/incidents/${encodeURIComponent(SITE)}`]: () => new Promise(r => { answers.inc = answers.inc || []; answers.inc.push(r); })
+    } });
+    await settleAll();
+    b.run(`showDrawer(${JSON.stringify(SITE)})`); await settleAll(); // 24h requested
+    b.run("loadSiteReport(currentDrawerSite, '30d')"); await settleAll();
+    b.run("loadSiteReport(currentDrawerSite, '7d')"); await settleAll();
+    const report = range => ({ status: 200, body: { success: true, range, timeframeLabel: range, hasData: true, uptime: 99, totalIncidents: 0, fullyCovered: true, unknownMs: 0 } });
+    const inc = label => ({ status: 200, body: { success: true, timeframeLabel: label, incidents: [], totalIncidents: 0 } });
+    answers.report[2](report("7d")); answers.inc[2](inc("last 7 days")); await settleAll();
+    answers.report[1](report("30d")); answers.inc[1](inc("last 30 days")); answers.report[0](report("24h")); answers.inc[0](inc("last 24 hours")); await settleAll();
+    assert.match(b.get("siteStats").innerHTML, /Uptime \(7d\)/);
+    assert.match(b.get("incidentTimeline").innerHTML, /last 7 days/);
+    assert.equal(b.run("getCurrentReportRange()"), "7d");
+  });
+
+  test("a report that fails says so instead of showing old figures", async () => {
+    const b = browser({ routes: { ...me,
+      "/stats": () => ({ status: 200, body: { [SITE]: { hasData: true, latencyHistory: [] } } }),
+      [`/api/report/${encodeURIComponent(SITE)}`]: () => ({ status: 500, body: { success: false } })
+    } });
+    await settleAll();
+    await b.run(`showDrawer(${JSON.stringify(SITE)})`); await settleAll();
+    assert.match(b.get("siteStats").innerHTML, /Could not load the 24h figures/);
+  });
+});
+
 describe("dashboard startup login check", () => {
   test("a startup check that never gets an answer is given up after 15 s and retried", async () => {
     const b = browser({ routes: { "/api/auth/me": () => new Promise(() => {}) } });

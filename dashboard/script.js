@@ -386,38 +386,23 @@ async function showDrawer(site){
     const s = data[site];
     if(!s){ content.innerHTML = `<div class="padded">No data</div>`; return; }
 
-    // SSL warning badge
-    const sslWarning = s.sslExpiryDays !== null && s.sslExpiryDays <= 30
-      ? `<span class="badge bad">⚠️ SSL expires in ${s.sslExpiryDays} days</span>`
-      : `<span class="badge good">🔒 SSL valid (${s.sslExpiryDays ?? '—'} days)</span>`;
-
+    currentDrawerSite = site;
+    currentDrawerStats = s;
     content.innerHTML = `
-      <div class="drawer-stats-grid">
-        <div class="drawer-stat"><div class="drawer-stat-label">Uptime (24h)</div><div class="drawer-stat-value">${esc(fmtUptime(s))}</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">Avg Response</div><div class="drawer-stat-value">${fmtMs(s.averageResponseTime)}</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">DNS Time</div><div class="drawer-stat-value">${s.avgDnsTime ?? '—'} ms</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">SSL</div><div class="drawer-stat-value">${sslWarning}</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">Min / Max</div><div class="drawer-stat-value">${s.minResponseTime ?? '—'} / ${s.maxResponseTime ?? '—'} ms</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">Server Errors (24h)</div><div class="drawer-stat-value">${s.serverErrors || 0}</div></div>
-        <div class="drawer-stat"><div class="drawer-stat-label">Up / Down / Unknown (24h)</div><div class="drawer-stat-value">${esc(fmtBreakdown(s))}</div></div>
-      </div>
-      ${s.coverageLabel ? `<div class="padded small">ℹ️ ${esc(s.coverageLabel)}</div>` : ""}
-      ${s.monitoringGapLabel ? `<div class="padded small">⚠️ ${esc(s.monitoringGapLabel)}. Uptime is measured over the time with checks only.</div>` : ""}
-
-      <!-- Report Section -->
-      <div class="report-section" style="margin-top: 24px; padding-top: 20px; border-top: 1px solid #e0e0e0;">
-        <h3>📊 Timeframe Report</h3>
-        <div class="report-timeframe-selector" style="display: flex; gap: 8px; margin: 12px 0;">
-          <button class="btn-report-time active" data-range="24h" onclick="loadSiteReport(currentDrawerSite, '24h')">24h</button>
-          <button class="btn-report-time" data-range="7d" onclick="loadSiteReport(currentDrawerSite, '7d')">7d</button>
-          <button class="btn-report-time" data-range="30d" onclick="loadSiteReport(currentDrawerSite, '30d')">30d</button>
-          <button class="btn-primary" style="margin-left: auto;" onclick="downloadSiteReport(currentDrawerSite, getCurrentReportRange())">⬇️ Download PDF</button>
+      <div class="report-timeframe-selector">
+        <div class="timeframe-switch" role="group" aria-label="Timeframe">
+          <button type="button" class="btn-report-time active" aria-pressed="true" data-range="24h" onclick="loadSiteReport(currentDrawerSite, '24h')">24h</button>
+          <button type="button" class="btn-report-time" aria-pressed="false" data-range="7d" onclick="loadSiteReport(currentDrawerSite, '7d')">7d</button>
+          <button type="button" class="btn-report-time" aria-pressed="false" data-range="30d" onclick="loadSiteReport(currentDrawerSite, '30d')">30d</button>
         </div>
-        <div id="reportSummary"></div>
+        <button class="btn-primary btn-report-download" onclick="downloadSiteReport(currentDrawerSite, getCurrentReportRange())">⬇️ Download PDF</button>
       </div>
+      <div id="siteStats" class="drawer-stats-grid"><div class="padded small">Loading...</div></div>
+      <div id="siteCoverage" class="site-coverage"></div>
 
-<div class="chart-section">
-        <h3>Response Time Trend</h3>
+      <div class="chart-section">
+        <h3>Response Time · latest ${latencyChecks(s)}</h3>
+        <p class="chart-note">${esc(latencyNote(s))}</p>
         <div class="chart-wrapper">
           <canvas id="latencyChart"></canvas>
         </div>
@@ -481,10 +466,7 @@ async function showDrawer(site){
       }
     });
 
-// load incidents after chart
-    loadIncidents(site);
-
-    // Load initial report (24h)
+    // Cards, coverage and incident timeline for the default timeframe
     loadSiteReport(site, "24h");
 
   } catch(e) {
@@ -493,78 +475,91 @@ async function showDrawer(site){
   }
 }
 
+// The chart always shows the most recent successful checks (up to 50), whatever timeframe is selected
+function latencyChecks(s) {
+  const n = (s.latencyHistory || []).length;
+  return n === 1 ? "1 check" : `${n} checks`;
+}
+function latencyNote(s) {
+  const h = s.latencyHistory || [];
+  if (!h.length) return "No successful checks yet. This chart does not follow the 24h / 7d / 30d selection.";
+  const t = p => new Date(p.time).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const span = h.length > 1 ? `, ${t(h[0])} to ${t(h[h.length - 1])}` : `, ${t(h[0])}`;
+  return `Most recent successful checks only (up to 50${span}). It is not a 24h, 7d or 30d trend and does not change with the timeframe above.`;
+}
+
 // Track current site for report functions
 let currentDrawerSite = null;
+let currentDrawerStats = null; // /stats entry of the open site: SSL and DNS (current values, not per timeframe)
 let currentReportRange = "24h";
+let reportRequest = 0;
+
+// Summary cards for one timeframe, from GET /api/report/:site (same numbers as the PDF)
+function renderSiteCards(r, s) {
+  const p = r.range;
+  const uptime = typeof r.uptime === "number" ? r.uptime.toFixed(2) + "%" : r.hasData ? "Unknown" : "No data";
+  const dur = ms => (r.hasData ? fmtDur(ms) : "—");
+  const ssl = s?.sslExpiryDays !== null && s?.sslExpiryDays !== undefined
+    ? (s.sslExpiryDays <= 30 ? `<span class="badge bad">⚠️ SSL expires in ${esc(s.sslExpiryDays)} days</span>` : `<span class="badge good">🔒 SSL valid (${esc(s.sslExpiryDays)} days)</span>`)
+    : `<span class="badge good">🔒 SSL valid (— days)</span>`;
+  const card = (label, value) => `<div class="drawer-stat"><div class="drawer-stat-label">${label}</div><div class="drawer-stat-value">${value}</div></div>`;
+  return [
+    card(`Uptime (${p})`, esc(uptime)),
+    card("Avg Response", esc(fmtMs(r.avgResponseTime))),
+    card("Min / Max", `${esc(r.minResponseTime ?? "—")} / ${esc(r.maxResponseTime ?? "—")} ms`),
+    card("Incidents", esc(r.totalIncidents ?? 0)),
+    card(`Up / Down / Unknown (${p})`, esc(`${dur(r.upMs)} / ${dur(r.totalDowntimeMs)} / ${dur(r.unknownMs)}`)),
+    card("Server Errors", esc(r.serverErrors ?? 0)),
+    card("Slow Requests", esc(r.slowRequests ?? 0)),
+    card("SSL", ssl),
+    card("DNS Time (24h)", `${esc(s?.avgDnsTime ?? "—")} ms`)
+  ].join("");
+}
+
+// How much of the timeframe was monitored, and how long there were no checks (unknown, not up or down)
+function renderCoverage(r) {
+  if (!r.hasData) return `<div class="padded small">ℹ️ No checks in the ${esc(r.timeframeLabel)}.</div>`;
+  const monitored = r.fullyCovered ? `the whole ${esc(r.timeframeLabel)}` : `${esc(fmtDur(r.monitoredMs))} of the ${esc(r.timeframeLabel)}`;
+  const unknown = r.unknownMs > 0
+    ? `⚠️ No checks for ${esc(fmtDur(r.unknownMs))}: that time is unknown and not counted as up or down.`
+    : "No monitoring gaps.";
+  return `<div class="padded small">ℹ️ Monitored for ${monitored}. ${unknown}</div>`;
+}
 
 window.loadSiteReport = async function(site, range) {
   currentDrawerSite = site;
   currentReportRange = range;
+  const request = ++reportRequest;
+  const current = () => request === reportRequest && currentDrawerSite === site;
 
-  // Update button states
   document.querySelectorAll('.btn-report-time').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.range === range);
+    btn.setAttribute('aria-pressed', String(btn.dataset.range === range));
   });
+  loadIncidents(site, range, current);
 
-  const summaryDiv = document.getElementById('reportSummary');
-  if (!summaryDiv) return;
-
-  summaryDiv.innerHTML = `<div class="padded small">Loading report...</div>`;
+  const cards = $('siteStats');
+  const coverage = $('siteCoverage');
+  if (!cards) return;
+  cards.classList.add('loading-dim');
 
   try {
-    const encoded = encodeURIComponent(site);
-    const res = await authFetch(`/api/report/${encoded}?range=${range}`, {
+    const res = await authFetch(`/api/report/${encodeURIComponent(site)}?range=${range}`, {
       headers: authHeaders()
     });
-    if (!res) return;
+    if (!res || !current()) return;
     const data = await res.json();
-
-    if (!data.success) {
-      summaryDiv.innerHTML = `<div class="padded small">Failed to load report</div>`;
-      return;
-    }
-
-    // Render report summary
-    summaryDiv.innerHTML = `
-      <div style="background: #f9f9f9; padding: 12px; border-radius: 6px; margin-bottom: 12px;">
-        <p style="margin: 0; font-size: 0.95em; line-height: 1.5; color: #1a1a1a;">${esc(data.summary)}</p>
-        ${data.coverageLabel ? `<p style="margin: 6px 0 0; font-size: 0.85em; color: #555;">ℹ️ ${esc(data.coverageLabel)}</p>` : ""}
-        ${data.monitoringGapLabel ? `<p style="margin: 6px 0 0; font-size: 0.85em; color: #555;">⚠️ ${esc(data.monitoringGapLabel)}</p>` : ""}
-      </div>
-      <div class="drawer-stats-grid">
-        <div class="drawer-stat">
-          <div class="drawer-stat-label">Uptime</div>
-          <div class="drawer-stat-value">${typeof data.uptime === "number" ? data.uptime.toFixed(2) + "%" : data.hasData ? "Unknown" : "No data"}</div>
-        </div>
-        <div class="drawer-stat">
-          <div class="drawer-stat-label">Avg Response</div>
-          <div class="drawer-stat-value">${fmtMs(data.avgResponseTime)}</div>
-        </div>
-        <div class="drawer-stat">
-          <div class="drawer-stat-label">Min / Max</div>
-          <div class="drawer-stat-value">${data.minResponseTime ?? "—"} / ${data.maxResponseTime ?? "—"} ms</div>
-        </div>
-        <div class="drawer-stat">
-          <div class="drawer-stat-label">Incidents</div>
-          <div class="drawer-stat-value">${data.totalIncidents}</div>
-        </div>
-        <div class="drawer-stat">
-          <div class="drawer-stat-label">Downtime (observed)</div>
-          <div class="drawer-stat-value">${esc(data.hasData ? fmtDur(data.totalDowntimeMs) : "—")}</div>
-        </div>
-        <div class="drawer-stat">
-          <div class="drawer-stat-label">Unknown (no checks)</div>
-          <div class="drawer-stat-value">${esc(data.hasData ? fmtDur(data.unknownMs) : "—")}</div>
-        </div>
-        <div class="drawer-stat">
-          <div class="drawer-stat-label">Slow Requests</div>
-          <div class="drawer-stat-value">${data.slowRequests}</div>
-        </div>
-      </div>
-    `;
+    if (!current()) return;
+    if (!res.ok || !data.success) throw new Error(data.message || `HTTP ${res.status}`);
+    cards.innerHTML = renderSiteCards(data, currentDrawerStats);
+    if (coverage) coverage.innerHTML = renderCoverage(data);
   } catch (err) {
+    if (!current()) return;
     console.error('Report load error:', err);
-    summaryDiv.innerHTML = `<div class="padded small">Error loading report</div>`;
+    cards.innerHTML = `<div class="padded small">Could not load the ${esc(range)} figures. Try again.</div>`;
+    if (coverage) coverage.innerHTML = "";
+  } finally {
+    if (current()) cards.classList.remove('loading-dim');
   }
 };
 
@@ -610,17 +605,19 @@ window.getCurrentReportRange = function() {
 };
 
 // ================= INCIDENT TIMELINE =================
-async function loadIncidents(site) {
+async function loadIncidents(site, range = "24h", isCurrent = () => true) {
   const container = document.getElementById("incidentTimeline");
   if (!container) return;
+  container.innerHTML = `<div class="padded small">Loading incidents...</div>`;
 
   try {
     const encoded = encodeURIComponent(site);
-    const res = await authFetch(`/api/incidents/${encoded}`, {
+    const res = await authFetch(`/api/incidents/${encoded}?range=${encodeURIComponent(range)}`, {
       headers: authHeaders()
     });
-    if (!res) return;
+    if (!res || !isCurrent()) return;
     const data = await res.json();
+    if (!isCurrent()) return;
 
     if (!data.success) {
       container.innerHTML = `<div class="incident-empty">Failed to load incidents.</div>`;
@@ -628,8 +625,7 @@ async function loadIncidents(site) {
     }
 
     const period = data.timeframeLabel || "last 24 hours";
-    const note = (data.coverageLabel ? `<div class="padded small">ℹ️ ${esc(data.coverageLabel)}</div>` : "")
-      + (data.monitoringGapLabel ? `<div class="padded small">⚠️ ${esc(data.monitoringGapLabel)}</div>` : "");
+    const note = ""; // coverage and monitoring gaps are shown once, under the summary cards
 
     if (data.incidents.length === 0) {
       container.innerHTML = `
@@ -671,6 +667,7 @@ async function loadIncidents(site) {
     }).join("");
 
   } catch (err) {
+    if (!isCurrent()) return;
     container.innerHTML = `<div class="incident-empty">Error loading incidents.</div>`;
     console.error("Incident load error:", err);
   }

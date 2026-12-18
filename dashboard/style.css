@@ -413,6 +413,7 @@ body {
 
 .add-site-inner input {
   flex: 1;
+  min-width: 0;
   padding: 11px 14px;
   background: white;
   border: 1px solid var(--border);
@@ -776,6 +777,38 @@ body {
   font-weight: 700;
   color: var(--text-primary);
 }
+
+/* Site details: timeframe bar above the summary cards */
+.report-timeframe-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; }
+.report-timeframe-selector .btn-report-download { margin-left: auto; }
+.timeframe-switch {
+  display: inline-flex;
+  padding: 4px;
+  gap: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.btn-report-time {
+  min-width: 56px;
+  min-height: 36px;
+  padding: 6px 14px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.btn-report-time:hover { background: white; color: var(--text-primary); }
+.btn-report-time:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn-report-time.active { background: var(--accent); color: white; box-shadow: 0 1px 3px rgba(99, 102, 241, 0.35); }
+.site-coverage { margin: -16px 0 24px; }
+.drawer-stats-grid.loading-dim { opacity: 0.5; transition: opacity 0.2s; }
+.chart-note { margin: -6px 0 12px; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
 
 .chart-section { margin-bottom: 28px; }
 
@@ -1530,12 +1563,21 @@ input:focus, select:focus {
     max-width: 480px;
   }
   .drawer-stats-grid { grid-template-columns: 1fr; }
+  .report-timeframe-selector .btn-report-download { margin-left: 0; flex-basis: 100%; min-height: 44px; }
+  .timeframe-switch { display: flex; width: 100%; }
+  .btn-report-time { flex: 1; min-height: 44px; }
+  .add-site-bar { padding: 16px 20px; }
+  .add-site-inner { flex-wrap: wrap; }
+  .add-site-label { flex-basis: 100%; }
+  .add-site-inner input { flex-basis: 100%; min-height: 44px; }
+  .add-site-inner .btn-primary { flex-basis: 100%; min-height: 44px; }
   .analytics-grid { grid-template-columns: 1fr; }
   .auth-container { padding: 32px 20px; }
 }
 
 @media (max-width: 480px) {
   .overview { grid-template-columns: 1fr; }
-  .topbar-right { flex-direction: column; gap: 8px; }
+  .topbar { height: auto; min-height: 64px; padding: 10px 16px; gap: 8px; }
+  .topbar-right { flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
   .logo-text { display: none; }
 }
