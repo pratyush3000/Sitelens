@@ -28,6 +28,8 @@ import mongoose from "mongoose";
 import DailyReport from "./models/DailyReport.js";
 import WorkerStatus from "./models/WorkerStatus.js";
 import Notification from "./models/Notification.js";
+import SiteRollup from "./models/SiteRollup.js";
+import SiteAnomaly from "./models/SiteAnomaly.js";
 import { createMonitoringRuntime } from "./monitoring/runtime.js";
 import { createMongoLeaseStore, LEASE_COLLECTION } from "./monitoring/lease.js";
 import { getMonitoringHealth } from "./monitoring/heartbeat.js";
@@ -49,7 +51,7 @@ if (MONITORING_CONFIG.mode === "embedded") {
     mode: "embedded",
     config: MONITORING_CONFIG,
     emailConfig: EMAIL_CONFIG,
-    models: { Log, Site, User, DailyReport, WorkerStatus, Notification },
+    models: { Log, Site, User, DailyReport, WorkerStatus, Notification, SiteRollup, SiteAnomaly },
     leaseStore: createMongoLeaseStore({ getCollection: () => mongoose.connection.db.collection(LEASE_COLLECTION) }),
     isDbReady: () => isDbConnected()
   });
@@ -235,6 +237,8 @@ app.get("/health", async (req, res) => {
 const monitoringService = createMonitoringService({
   Log,
   Site,
+  SiteRollup,
+  SiteAnomaly,
   slowThreshold: MONITORING_CONFIG.slowThreshold,
   checkIntervalMs: MONITORING_CONFIG.interval
 });

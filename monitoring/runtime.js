@@ -6,15 +6,19 @@ import { createScheduler, abortReason } from "./scheduler.js";
 import { createChecker } from "./checker.js";
 import { createNotifier } from "./notifier.js";
 import { createHeartbeat } from "./heartbeat.js";
+import { createRollupJob, createMongoRollupStore } from "./rollupJob.js";
+import { createAnomalyDetector, createMongoAnomalyStore } from "./anomalyDetector.js";
 import { createNotificationQueue, createMongoNotificationStore, createMemoryNotificationStore } from "./notificationQueue.js";
 
 export function createMonitoringRuntime({
   mode,
   config, // MONITORING_CONFIG
   emailConfig,
-  models, // { Log, Site, User, DailyReport, WorkerStatus, Notification }
+  models, // { Log, Site, User, DailyReport, WorkerStatus, Notification, SiteRollup, SiteAnomaly }
   leaseStore,
   notificationStore, // optional (tests); default: MongoDB outbox from models.Notification
+  rollupStore, // optional (tests); default: MongoDB, from models.SiteRollup
+  anomalyStore, // optional (tests); default: MongoDB, from models.SiteAnomaly
   isDbReady,
   http, // optional overrides (tests)
   resolveDns,
@@ -29,9 +33,10 @@ export function createMonitoringRuntime({
   reportCheckMs = 60000,
   log = console
 }) {
-  const { Log, Site, User, DailyReport, WorkerStatus, Notification } = models;
+  const { Log, Site, User, DailyReport, WorkerStatus, Notification, SiteRollup, SiteAnomaly } = models;
   let scheduler = null;
   let checker = null;
+  let rollups = null;
 
   const lease = new Lease({
     store: leaseStore,
@@ -45,6 +50,7 @@ export function createMonitoringRuntime({
     onAcquired: () => {
       checker?.alertStates.clear();
       scheduler?.refreshSoon();
+      rollups?.reset();
     },
     // Stop in-flight HTTP/DNS immediately; the checker also refuses to save or alert without ownership
     onLost: reason => scheduler?.abortAll(`lease_${reason}`)
@@ -109,6 +115,30 @@ export function createMonitoringRuntime({
     log
   });
 
+  // Five-minute summaries and, after them, anomaly detection (off unless ANOMALY_MODE=shadow). Results are only stored.
+  // Reads stored data only; checks and alerts never wait for it.
+  if (config.anomalyMode === "shadow" && (rollupStore || SiteRollup)) {
+    const detector = anomalyStore || SiteAnomaly
+      ? createAnomalyDetector({
+          store: anomalyStore ?? createMongoAnomalyStore({ Site, SiteRollup, SiteAnomaly }),
+          checkIntervalMs: config.interval,
+          retentionDays: config.logRetentionDays,
+          wallNow,
+          log
+        })
+      : null;
+    rollups = createRollupJob({
+      detector,
+      store: rollupStore ?? createMongoRollupStore({ Log, Site, SiteRollup }),
+      isOwner,
+      isDbReady,
+      retentionDays: config.logRetentionDays,
+      clock,
+      wallNow,
+      log
+    });
+  }
+
   const heartbeat = createHeartbeat({
     WorkerStatus,
     ownerId,
@@ -144,6 +174,7 @@ export function createMonitoringRuntime({
     checker,
     notifier,
     notifications,
+    rollups,
     heartbeat,
 
     start() {
@@ -154,6 +185,7 @@ export function createMonitoringRuntime({
       scheduler.start();
       heartbeat.start();
       notifications.start();
+      rollups?.start();
       reportTimer = clock.setTimeout(reportLoop, Math.min(reportCheckMs, 15000));
     },
 
@@ -166,9 +198,11 @@ export function createMonitoringRuntime({
       running = false;
       if (reportTimer) clock.clearTimeout(reportTimer);
       heartbeat.stop();
+      const rollupsStopped = rollups?.stop(); // short, bounded wait; runs while the checks finish
       const result = await scheduler.stop({ timeoutMs });
       await notifications.stop(); // waits for at most one email (bounded by its send time limit)
       if (reportRun) await reportRun;
+      await rollupsStopped;
       await lease.stop();
       log.log?.(`🛑 Monitoring runtime stopped (waited for ${result.waitedFor} checks, aborted ${result.aborted})`);
       return result;

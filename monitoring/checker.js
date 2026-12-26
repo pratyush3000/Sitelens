@@ -248,7 +248,8 @@ export function createChecker({
       statusCode,
       responseTime,
       rating,
-      timestamp: new Date()
+      timestamp: new Date(),
+      source: "monitor"
     };
     if (result.errorType) logData.errorType = result.errorType;
     if (requestError) logData.error = safeErrorMessage(requestError);

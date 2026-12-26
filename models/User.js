@@ -48,6 +48,10 @@ async function cascadeDeleteUser(userId) {
       AIVisibilityLog.deleteMany({ userId }),
       AIVisibilityMonitor.deleteMany({ userId })
     ]);
+    // After the sites are gone, so the summary job cannot write new ones afterwards
+    for (const name of ["SiteRollup", "SiteAnomaly"]) {
+      if (mongoose.models[name]) results.push(await mongoose.models[name].deleteMany({ userId }));
+    }
 
     const totalDeleted = results.reduce((sum, r) => sum + (r.deletedCount || 0), 0);
     console.log(`✅ Cascade deleted ${totalDeleted} records for user ${userId}`);

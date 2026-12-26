@@ -6,7 +6,8 @@ import { createSiteStatsReader } from "../utils/siteStatsQuery.js";
 // Dashboard cards, the details panel, the incident timeline and the report all use the same reader, so they share
 // one window (default: last 24 hours) and one set of rules (see utils/metrics.js).
 // checkIntervalMs: the monitoring check interval; sets how long one check vouches for a site (see gapThresholdFor)
-export function createMonitoringService({ Log, Site, slowThreshold = 2000, checkIntervalMs = 20000 }) {
+// SiteRollup, SiteAnomaly (optional): five-minute summaries and internal anomaly results, removed together with their site
+export function createMonitoringService({ Log, Site, SiteRollup = null, SiteAnomaly = null, slowThreshold = 2000, checkIntervalMs = 20000 }) {
   const reader = createSiteStatsReader({ Log, slowThreshold, gapThresholdMs: gapThresholdFor(checkIntervalMs) });
 
   // Final stats for one of the user's sites over one window (24h, 7d or 30d)
@@ -54,6 +55,7 @@ export function createMonitoringService({ Log, Site, slowThreshold = 2000, check
       const entry = new Log({
         ...payload,
         userId,
+        source: "collect", // after ...payload, so a request cannot pass itself off as one of our own checks
         timestamp: payload.timestamp ? new Date(payload.timestamp) : new Date()
       });
       await entry.save();
@@ -95,6 +97,15 @@ export function createMonitoringService({ Log, Site, slowThreshold = 2000, check
 
       const deletedSiteResult = await Site.deleteMany({ website: { $in: candidates }, userId });
       const logResult = await Log.deleteMany({ website: { $in: candidates }, userId });
+      // Last, so the summary job cannot write new data afterwards. The site is already gone at this point, so a
+      // failure here must not report the removal as failed; leftovers expire on their own.
+      for (const Model of [SiteRollup, SiteAnomaly]) {
+        try {
+          await Model?.deleteMany({ website: { $in: candidates }, userId });
+        } catch (err) {
+          console.warn(`⚠️ Could not delete the summaries of a removed site: ${err.message}`);
+        }
+      }
       const removedSite = deletedSiteResult?.deletedCount > 0;
       const removedLogs = logResult?.deletedCount || 0;
 

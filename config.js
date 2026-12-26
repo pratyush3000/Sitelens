@@ -50,6 +50,9 @@ export const MONITORING_CONFIG = {
   heartbeatMs: parseInt(process.env.HEARTBEAT_MS) || 10000,
   workerStaleAfterMs: parseInt(process.env.WORKER_STALE_AFTER_MS) || 90000,
 
+  // Anomaly detection: "off" (default) or "shadow" = store summaries and detection results, nothing is shown or sent
+  anomalyMode: process.env.ANOMALY_MODE === "shadow" ? "shadow" : "off",
+
   // Raw log retention via MongoDB TTL (applies to logs written from now on)
   logRetentionDays: parseInt(process.env.LOG_RETENTION_DAYS) || 30
 };

@@ -1,6 +1,8 @@
 import User from "../models/User.js";
 import Site from "../models/Site.js";
 import Log from "../models/Log.js";
+import SiteRollup from "../models/SiteRollup.js";
+import SiteAnomaly from "../models/SiteAnomaly.js";
 import AIVisibilityLog from "../models/AIVisibilityLog.js";
 import AIVisibilityMonitor from "../models/AIVisibilityMonitor.js";
 
@@ -30,6 +32,16 @@ export async function cleanupOrphanedData() {
         const orphanedIds = orphaned.map(r => r._id);
         const result = await model.deleteMany({ _id: { $in: orphanedIds } });
         console.log(`   ✅ ${name}: Deleted ${result.deletedCount} orphaned records`);
+        totalDeleted += result.deletedCount;
+      }
+    }
+
+    // Summaries and anomaly results: read only the distinct owners, not every row
+    for (const Model of [SiteRollup, SiteAnomaly]) {
+      const orphanedOwners = (await Model.distinct("userId")).filter(id => !validUserIds.has(String(id)));
+      if (orphanedOwners.length > 0) {
+        const result = await Model.deleteMany({ userId: { $in: orphanedOwners } });
+        console.log(`   ✅ ${Model.modelName}: Deleted ${result.deletedCount} orphaned records`);
         totalDeleted += result.deletedCount;
       }
     }

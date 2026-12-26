@@ -21,6 +21,9 @@ const logSchema = new mongoose.Schema({
   errorType: { type: String }, // blocked, client_error, timeout, server_error, down
   timestamp: { type: Date, default: Date.now },
   dnsResolutionTime: { type: Number },
+  // Who stored this record: "monitor" = our checker, "collect" = sent by a user through /collect (set by the server,
+  // never taken from the request). Missing on logs written before this field existed.
+  source: { type: String },
   expiresAt: { type: Date, default: () => computeLogExpiry() } // raw-log retention (LOG_RETENTION_DAYS)
 
 });
