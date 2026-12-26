@@ -176,6 +176,34 @@ describe("summary job", () => {
     assert.ok(store.of({ website }).every(r => r.expiresAt - r.start === 30 * DAY));
   });
 
+  test("checks and summaries from before the website was added are never used, also after a restart", async () => {
+    const added = T0 - DAY - 100_000; // in the middle of a five-minute period
+    const again = { ...site(1), addedAt: new Date(added) };
+    const first = T0 - DAY; // the first full period after it
+    const { state, store, make } = setup({ sites: [again], logs: { [again.website]: checks(T0 - 5 * DAY, T0 + 3600_000) } });
+    const left = { start: new Date(T0 - 2 * DAY), checks: 7 }; // left behind by a failed deletion
+    store.rows.set(`${again.website}|${T0 - 2 * DAY}`, left);
+    const starts = () => store.of(again).filter(r => r !== left).map(r => r.start.getTime());
+    await make().runOnce();
+    assert.deepEqual([Math.min(...starts()), starts().length], [first, 287]);
+    state.now += 6 * BUCKET_MS;
+    await make().runOnce(); // a restarted process continues instead of starting again
+    assert.deepEqual([Math.min(...starts()), starts().length], [first, 293]);
+    assert.equal(left.checks, 7);
+  });
+
+  test("a website added a moment ago waits for its first full period", async () => {
+    const again = { ...site(1), addedAt: new Date(T0 - 1000) };
+    const { state, store, make } = setup({ sites: [again], logs: { [again.website]: checks(T0 - DAY, T0 + 3600_000) } });
+    const job = make();
+    state.now = T0 + 60_000;
+    await job.runOnce();
+    assert.equal(store.rows.size, 0);
+    state.now += BUCKET_MS;
+    await job.runOnce();
+    assert.deepEqual(store.of(again).map(r => r.start.getTime()), [T0]);
+  });
+
   test("one failing website does not stop the others and is retried", async () => {
     const sites = [site(1), site(2), site(3)];
     const logs = Object.fromEntries(sites.map(s => [s.website, checks(T0 - DAY, T0 - 60_000)]));

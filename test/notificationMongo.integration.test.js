@@ -4,7 +4,10 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
 
+import Log from "../models/Log.js";
 import Notification from "../models/Notification.js";
+import Site from "../models/Site.js";
+import { createChecker } from "../monitoring/checker.js";
 import { createMongoNotificationStore, createNotificationQueue } from "../monitoring/notificationQueue.js";
 
 const uri = process.env.TEST_MONGO_URI;
@@ -122,6 +125,82 @@ describe("notification outbox on a real MongoDB", { skip: enabled ? false : "set
     }
     assert.deepEqual(attempts, { down: 5, recovered: 5 });
     assert.equal(await Model.countDocuments({ status: "failed" }), 2);
+  });
+
+  test("open outage: exact website and user, newest outage, closed by its RECOVERED, read from the index", async () => {
+    await Model.deleteMany({});
+    const q = queueFor("A", async () => {});
+    const X = "https://x.test/";
+    const at = min => new Date(START.getTime() + min * 60_000);
+    const start = async (extra = {}) => (await q.openOutage({ userId, website: X, ...extra }))?.getTime() ?? null;
+    assert.equal(await start(), null);
+    // Similar websites, also one that contains the separator of the key, and another user
+    for (const website of ["https://x.test/shop", "https://x.test", "https://x.test/|2099", "https://xx.test/"]) await q.enqueue(down(website, { episodeStart: at(9) }));
+    await q.enqueue(down(X, { userId: new mongoose.Types.ObjectId(), episodeStart: at(9) }));
+    assert.equal(await start(), null);
+
+    await q.enqueue(down(X));
+    assert.equal(await start(), START.getTime());
+    assert.equal(await start({ userId: String(userId) }), START.getTime());
+    assert.equal(await start({ since: at(-1) }), START.getTime());
+    assert.equal(await start({ since: at(1) }), null, "older than the current website");
+    await q.enqueue({ ...down(X), type: "recovered" });
+    assert.equal(await start(), null);
+    await q.enqueue(down(X, { episodeStart: at(5) }));
+    assert.equal(await start(), at(5).getTime());
+
+    const prefix = `down|${userId}|${X}|`;
+    const plan = JSON.stringify((await Model.find({ key: { $gte: prefix, $lt: `${prefix}~` }, website: X }).sort({ key: -1 }).limit(1).explain("executionStats")));
+    assert.match(plan, /IXSCAN/);
+    assert.doesNotMatch(plan, /COLLSCAN|"SORT"/);
+  });
+
+  test("restarts with customer records and records without a source: the same alerts as from our own checks alone", async () => {
+    await Model.deleteMany({});
+    const Logs = conn.model("Log", Log.schema);
+    const Sites = conn.model("Site", Site.schema);
+    const website = "https://restart.test/";
+    const base = Date.now() - 3600_000;
+    const time = min => new Date(base + min * 60_000);
+    const record = (min, up, source) => ({
+      website, userId, timestamp: time(min), messagetype: up ? "up" : "down", success: up, statusCode: up ? 200 : 503, responseTime: 5, ...(source && { source })
+    });
+    const range = (from, to, ...rest) => Array.from({ length: to - from }, (_, k) => record(from + k, ...rest));
+    const q = queueFor("A", async () => {});
+    const alerts = async () => (await Model.find().sort({ episodeStart: 1, type: 1 }).lean()).map(r => [r.type, r.episodeStart.getTime()]);
+    // stored: records before the restart; reported: DOWN alerts that were sent; then a new process checks the website
+    async function restart({ stored, reported = [], statuses }) {
+      await Promise.all([Model.deleteMany({}), Logs.deleteMany({ website }), Sites.deleteMany({ website })]);
+      const doc = await Sites.create({ website, userId, addedAt: time(-60) });
+      await Logs.collection.insertMany(stored);
+      for (const min of reported) await q.enqueue({ type: "down", userId, website, episodeStart: time(min), detectedAt: time(min + 1) });
+      let status;
+      const checker = createChecker({
+        Log: Logs, Site: Sites, enqueueAlert: q.enqueue, openOutage: q.openOutage, log: quiet,
+        http: async () => ({ status, data: { destroy() {} } }), resolveDns: async () => 1, sslLookup: async () => 60
+      });
+      for (status of statuses) {
+        assert.equal((await checker.check({ id: doc._id, key: "k", website, userId, addedAt: doc.addedAt })).saved, true);
+        await new Promise(r => setTimeout(r, 3)); // different timestamps
+      }
+      return alerts();
+    }
+    try {
+      const near = list => list.map(([type, t]) => [type, Math.round((t - base) / 60_000)]);
+      // Healthy; a customer sends 12 DOWN records
+      assert.deepEqual(await restart({ stored: [...range(0, 12, true, "monitor"), ...range(12, 24, false, "collect")], statuses: [200, 200] }), []);
+      // Down and reported; a customer sends 12 UP records
+      assert.deepEqual(
+        near(await restart({ stored: [...range(0, 5, true, "monitor"), ...range(5, 30, false, "monitor"), ...range(30, 42, true, "collect")], reported: [5], statuses: [503, 200, 200] })),
+        [["down", 5], ["recovered", 5]]
+      );
+      // Everything stored by the old version: a reported outage goes on, an unreported "outage" proves nothing
+      assert.deepEqual(near(await restart({ stored: [...range(0, 5, true), ...range(5, 30, false)], reported: [5], statuses: [503, 503, 200] })), [["down", 5], ["recovered", 5]]);
+      assert.deepEqual(await restart({ stored: [...range(0, 5, true), ...range(5, 30, false)], statuses: [200, 200] }), []);
+      assert.equal(await Logs.countDocuments({ website }), 32, "all records are still there");
+    } finally {
+      await Promise.all([Logs.deleteMany({ website }), Sites.deleteMany({ website })]);
+    }
   });
 
   test("counts by status for internal diagnostics", async () => {

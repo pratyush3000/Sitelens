@@ -48,8 +48,8 @@ function memoryStore(data) {
       await store.hook?.("loadStates");
       return ids.filter(id => docs.has(id)).map(id => structuredClone({ _id: id, ...docs.get(id) }));
     },
-    async firstVerified(site) {
-      return data.get(site)?.find(r => r.unverified === 0)?.start.getTime() ?? null;
+    async firstVerified(site, from) {
+      return data.get(site)?.find(r => r.start >= from && r.unverified === 0)?.start.getTime() ?? null;
     },
     async *readRows(site, from, to) {
       await store.hook?.("readRows", site);
@@ -127,7 +127,7 @@ describe("slowdown", () => {
     assert.equal(e.endReason, "recovered");
     assert.ok(e.normal > 190 && e.normal < 210 && e.observed > 500 && e.peak >= e.observed && e.limit === e.normal + 100);
     assert.equal(e.early, true, "less than 14 days of history");
-    assert.equal(e.shared, false);
+    assert.deepEqual([e.cause, e.sharedFor], [null, 0]);
   });
 
   test("a lasting change becomes the new normal instead of an endless anomaly", async () => {
@@ -255,12 +255,80 @@ describe("several sites", () => {
     assert.deepEqual([e.affected, e.compared], [1, 5]);
   });
 
-  test("most sites at once: a SiteLens-side problem, nobody gets an event, but it is counted", async () => {
+  test("most sites at once: every affected site keeps its event, marked as possible_shared_cause", async () => {
     for (const x of [ms => ({ p50: ms * 4 }), () => ({ t: 4 }), () => ({ c: 4 })]) {
       const store = await together(five, ["s1", "s2", "s3", "s4"], x);
-      for (const s of five) assert.deepEqual(store.docs.get(s._id).events, [], s._id);
-      assert.ok(Object.values(store.docs.get("s1").state).some(k => k.suppressed > 0));
+      for (const s of five.slice(0, 4)) {
+        const { events } = store.docs.get(s._id);
+        assert.equal(events.length, 1, s._id);
+        assert.equal(events[0].cause, "possible_shared_cause");
+        assert.ok(events[0].sharedFor > 0);
+        assert.ok(events[0].observed > events[0].limit, "the evidence is complete");
+      }
+      assert.deepEqual(store.docs.get("s5").events, []);
     }
+  });
+
+  // Customer A: one website. Customer B: several websites with another normal speed.
+  const customerA = site(1, "a.test", "A");
+  const customerB = [2, 3, 4].map(n => site(n, `b${n}.test`, "B"));
+  async function twoCustomers({ others = customerB, slowA = 100, slowB = 20 }) {
+    const slow = length => (i, ms) => (i >= start && i < start + length ? { p50: ms * 4 } : {});
+    const data = new Map([[customerA, series(10, slow(slowA), { base: 200 })], ...others.map((s, n) => [s, series(10, slow(slowB), { base: 3000, seed: n + 2 })])]);
+    const store = memoryStore(data);
+    await detectorFor(store, 10 * DAY).run(listOf(store, 10 * DAY));
+    return store.docs;
+  }
+  const own = ({ cause, sharedFor, affected, compared, ...rest }) => rest; // without the comparison with other sites
+
+  test("two customers slow at the same time: nothing is lost, also when the other customer recovers first", async () => {
+    const docs = await twoCustomers({});
+    const [e, ...more] = docs.get("s1").events;
+    assert.equal(more.length, 0);
+    assert.equal(e.cause, "possible_shared_cause");
+    assert.deepEqual([index(e.start), index(e.end)], [start, start + 100]);
+    assert.ok(e.sharedFor >= 15 && e.sharedFor <= 26, `shared only while the others were slow too: ${e.sharedFor}`);
+    for (const s of customerB) assert.deepEqual(docs.get(s._id).events.map(b => b.cause), ["possible_shared_cause"]);
+  });
+
+  test("two customers with one website each: two events, not enough hosts for a shared cause", async () => {
+    const docs = await twoCustomers({ others: customerB.slice(0, 1) });
+    for (const n of ["s1", "s2"]) assert.deepEqual(docs.get(n).events.map(e => e.cause), [null]);
+  });
+
+  test("other customers change only the mark: baseline, evidence and times equal those of the website alone", async () => {
+    const alone = await twoCustomers({ others: [] });
+    const together = await twoCustomers({});
+    assert.deepEqual(together.get("s1").events.map(own), alone.get("s1").events.map(own));
+    assert.equal(alone.get("s1").events[0].cause, null);
+    assert.ok(Math.abs(together.get("s1").events[0].normal - 200) < 10);
+    for (const s of customerB) assert.ok(Math.abs(together.get(s._id).events[0].normal - 3000) < 150);
+    assert.deepEqual([together.get("s1").status, together.get("s1").historyDays], [alone.get("s1").status, alone.get("s1").historyDays]);
+  });
+
+  test("results saved by the previous rules version can be continued", async () => {
+    const slow = new Map(five.map((s, n) => [s, series(9, (i, ms) => (n < 4 && i >= start && i < start + 20 ? { p50: ms * 4 } : {}), { seed: n + 1 })]));
+    for (const stop of [start + 2, start + 8]) { // in the middle of the evidence, and during the event
+      const store = memoryStore(slow);
+      await detectorFor(store, stop).run(listOf(store, stop));
+      for (const doc of store.docs.values()) {
+        for (const s of Object.values(doc.state)) { delete s.shared; Object.assign(s, { muted: false, suppressed: 0 }); }
+        for (const e of doc.events) { delete e.sharedFor; delete e.cause; e.shared = false; }
+      }
+      await detectorFor(store, 9 * DAY).run(listOf(store, 9 * DAY));
+      const [e, ...more] = store.docs.get("s1").events;
+      assert.equal(more.length, 0);
+      assert.equal(e.cause, "possible_shared_cause");
+      assert.ok(e.sharedFor > 0);
+    }
+  });
+
+  test("a problem that starts on one site and spreads later is marked too", async () => {
+    const data = new Map(five.map((s, n) => [s, series(9, (i, ms) => (n < 4 && i >= start + (n ? 10 : 0) && i < start + 20 ? { p50: ms * 4 } : {}), { seed: n + 1 })]));
+    const store = memoryStore(data);
+    await detectorFor(store, 9 * DAY).run(listOf(store, 9 * DAY));
+    const [e] = store.docs.get("s1").events;
+    assert.deepEqual([e.affected, e.cause, e.sharedFor], [1, "possible_shared_cause", 10]);
   });
 
   test("several pages of one host are one opinion: a slow customer server is not taken for our own problem", async () => {
@@ -363,6 +431,112 @@ describe("restart, duplicate execution and lease changes", () => {
     assert.ok(doc.events.length < count);
     assert.ok(doc.events.every(e => !e.end || index(e.start) > 6.5 * DAY));
     assert.equal(doc.expiresAt - doc.evaluatedTo, 30 * DAY * BUCKET_MS);
+  });
+});
+
+describe("limit of 200 events per site", () => {
+  const start = 9 * DAY;
+  // Three problems at once from `start` on, for 60 summaries
+  const all = (i, ms) => (i >= start && i < start + 60 ? { p50: ms * 5, s: 3, c: 3 } : {});
+  const slow = (i, ms) => (i >= start && i < start + 60 ? { p50: ms * 5 } : {});
+  // Closed events; number k ends at summary `from` + k
+  const closed = (count, from) => Array.from({ length: count }, (_, k) => ({
+    kind: "client_errors", start: at(from + k - 1), detectedAt: at(from + k), end: at(from + k), endReason: "recovered", limit: 1, peak: 1, cause: null, sharedFor: 0, n: k
+  }));
+  const numbers = doc => doc.events.filter(e => e.n !== undefined).map(e => e.n);
+  const range = (from, to) => Array.from({ length: to - from }, (_, k) => from + k);
+
+  async function continued(change, newer) {
+    const store = memoryStore(new Map([[site(1), series(10, change)]]));
+    await detectorFor(store, start + 20).run(listOf(store, start + 20));
+    const opened = structuredClone(store.docs.get("s1").events);
+    store.docs.get("s1").events.push(...newer);
+    const until = async i => {
+      await detectorFor(store, i).run(listOf(store, i)); // a new process each time
+      return store.docs.get("s1");
+    };
+    return { opened, until };
+  }
+
+  test("an open event survives more than 200 newer events, and also stays after it has ended", async () => {
+    for (const count of [199, 200, 250]) {
+      const { opened, until } = await continued(slow, closed(count, start - 260));
+      assert.deepEqual(opened.map(e => [e.kind, e.end]), [["slowdown", null]]);
+      let doc = await until(start + 21);
+      const [e, ...more] = doc.events.filter(x => x.kind === "slowdown");
+      assert.equal(more.length, 0);
+      assert.deepEqual([index(e.start), index(e.detectedAt), e.end, e.observed], [start, index(opened[0].detectedAt), null, opened[0].observed]);
+      assert.equal(doc.events.length, 200);
+      assert.equal(doc.eventsDropped, count - 199);
+      assert.deepEqual(numbers(doc), range(count - 199, count), "the oldest closed events were removed");
+
+      doc = await until(start + 100);
+      const ended = doc.events.filter(x => x.kind === "slowdown");
+      assert.deepEqual(ended.map(x => [index(x.start), index(x.end), x.endReason]), [[start, start + 60, "recovered"]]);
+      assert.equal(doc.events.length, 200);
+    }
+  });
+
+  test("several open events all survive", async () => {
+    const { opened, until } = await continued(all, closed(250, start - 260));
+    assert.deepEqual(opened.map(e => e.kind).sort(), ["client_errors", "server_errors", "slowdown"]);
+    const doc = await until(start + 21);
+    const open = doc.events.filter(e => !e.end);
+    assert.deepEqual(open.map(e => [e.kind, e.start]), opened.map(e => [e.kind, e.start]));
+    assert.equal(doc.events.length, 200);
+    assert.equal(doc.eventsDropped, 53);
+    assert.deepEqual(numbers(doc), range(53, 250));
+  });
+
+  test("without open events: up to 200 stay untouched, above that the ones that ended first are removed", async () => {
+    for (const [count, dropped] of [[10, 0], [200, 0], [205, 5]]) {
+      const { opened, until } = await continued(() => ({}), closed(count, start - 260));
+      assert.deepEqual(opened, []);
+      let doc = await until(start + 21);
+      assert.deepEqual(numbers(doc), range(dropped, count));
+      assert.equal(doc.eventsDropped, dropped);
+      doc = await until(start + 22);
+      assert.deepEqual([doc.events.length, doc.eventsDropped], [count - dropped, dropped], "nothing is removed twice");
+    }
+    // "Oldest" means ended first, whatever the order in which the events started
+    const { until } = await continued(() => ({}), closed(201, start - 260).reverse());
+    assert.deepEqual(numbers(await until(start + 21)), range(1, 201).reverse());
+  });
+});
+
+describe("a website that was deleted and added again", () => {
+  const added = 10 * DAY;
+  const again = { ...site(1), _id: "s1-new", addedAt: new Date(at(added).getTime() - 60_000) }; // rounded up to `added`
+  // Old summaries (slow and failing) are still there; the current registration is fast and healthy
+  const rows = days => series(days, (i, ms) => (i < added ? { p50: ms * 20, s: i % 3 } : {}));
+  const run = async (store, days) => {
+    await detectorFor(store, days * DAY).run(listOf(store, days * DAY));
+    return store.docs.get("s1-new");
+  };
+
+  test("learns from zero for 3 days although old summaries remain", async () => {
+    for (const [days, status, historyDays] of [[10.5, "learning", 1], [11, "learning", 1], [12.9, "learning", 3], [13.5, "active", 4]]) {
+      const doc = await run(memoryStore(new Map([[again, rows(days)]])), days);
+      assert.deepEqual([doc.status, doc.historyDays], [status, historyDays], `day ${days}`);
+      assert.deepEqual(doc.events, []);
+    }
+  });
+
+  test("its baseline equals that of a website without any old records", async () => {
+    const problem = (i, ms) => (i >= 15 * DAY && i < 15 * DAY + 12 ? { p50: ms * 4, s: 4 } : null);
+    const old = series(16, (i, ms) => problem(i, ms) ?? (i < added ? { p50: ms * 20, s: i % 3 } : {}));
+    const doc = await run(memoryStore(new Map([[again, old]])), 16);
+    const clean = await run(memoryStore(new Map([[again, old.filter(r => r.start >= at(added))]])), 16);
+    assert.deepEqual(kinds(doc).sort(), ["server_errors", "slowdown"]);
+    assert.deepEqual(doc, clean);
+  });
+
+  test("restarts during and after the learning time do not start it again", async () => {
+    const store = memoryStore(new Map([[again, rows(14)]]));
+    const seen = [];
+    for (let days = 10.25; days <= 14; days += 0.25) seen.push((await run(store, days)).status); // a new process each time
+    assert.deepEqual(seen, [...Array(12).fill("learning"), ...Array(4).fill("active")]);
+    assert.deepEqual(store.docs.get("s1-new"), await run(memoryStore(new Map([[again, rows(14)]])), 14));
   });
 });
 

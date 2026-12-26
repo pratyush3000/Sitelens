@@ -34,7 +34,7 @@ const DAY = 24 * 3600_000;
 const END = Math.floor(Date.now() / FIVE) * FIVE; // real time, so the TTL index does not remove test data
 const NOW = END + 60_000;
 const id = () => new mongoose.Types.ObjectId();
-const newSite = (website, userId = id()) => ({ _id: id(), website, userId });
+const newSite = (website, userId = id()) => ({ _id: id(), website, userId, addedAt: new Date(NOW - 40 * DAY) });
 
 // One check a minute is enough here (interval 60 s); change(age in ms before END, n) alters a check, null = not monitored
 function logsOf(site, days, change = () => ({})) {
@@ -111,6 +111,65 @@ describe("anomaly detection in shadow mode (MongoDB)", { skip: target ? false : 
     await seed([a, logsOf(a, 5, age => (recent(1)(age) ? { responseTime: 900 } : {}))], [b, logsOf(b, 5)]);
     await makeJob().runOnce();
     assert.deepEqual([await summary(a), await summary(b)], [["slowdown"], []]);
+  });
+
+  test("two customers slow at the same time: every event is stored, marked, with its own baseline", async () => {
+    const slow = factor => age => (recent(1)(age) ? { responseTime: 900 * factor } : factor > 1 ? { responseTime: 200 * factor } : {});
+    const [a, healthy] = [newSite("https://a.test/"), newSite("https://healthy.test/")];
+    const customerB = id();
+    const b = [1, 2, 3].map(n => newSite(`https://b${n}.test/`, customerB));
+    await seed([a, logsOf(a, 5, slow(1))], ...b.map(s => [s, logsOf(s, 5, slow(10))]), [healthy, logsOf(healthy, 5)]);
+    await makeJob().runOnce();
+    for (const s of [a, ...b]) {
+      const { events, userId } = await resultOf(s);
+      assert.deepEqual(events.map(e => [e.kind, e.cause]), [["slowdown", "possible_shared_cause"]], s.website);
+      assert.ok(events[0].sharedFor > 0);
+      assert.ok(Math.abs(events[0].normal - (s === a ? 200 : 2000)) < 20, `${s.website}: ${events[0].normal}`);
+      assert.equal(String(userId), String(s.userId));
+    }
+    assert.deepEqual(await summary(healthy), []);
+    // Nothing that names another customer or website is stored with a result
+    const text = JSON.stringify(await resultOf(a));
+    for (const s of [...b, healthy]) assert.ok(!text.includes(s.website) && !text.includes(String(s.userId)));
+  });
+
+  test("deleted and added again while old records remain: learning starts from zero", async () => {
+    const [old, other] = [newSite("https://again.test/"), newSite("https://again.test/")]; // the same URL of another user
+    const change = age => (recent(1)(age) ? { responseTime: 900 } : {});
+    await seed([old, logsOf(old, 5, change)], [other, logsOf(other, 5, change)]);
+    await makeJob().runOnce();
+    assert.deepEqual([(await resultOf(old)).status, await summary(old)], ["active", ["slowdown"]]);
+    const otherBefore = await resultOf(other);
+
+    // The database fails after the website itself was deleted: logs, summaries and the old result stay
+    const failing = { deleteMany: async () => { throw new Error("connection lost"); } };
+    await assert.rejects(createMonitoringService({ Log: failing, Site, SiteRollup, SiteAnomaly }).removeSite(old.website, old.userId));
+    const service = createMonitoringService({ Log, Site, SiteRollup, SiteAnomaly });
+    await service.addSite(old.website, old.userId);
+    const again = await Site.findOne({ website: old.website, userId: old.userId }).lean();
+    assert.notEqual(String(again._id), String(old._id));
+    assert.ok(Date.now() - again.addedAt < 60_000);
+    const count = await SiteRollup.countDocuments({ userId: old.userId });
+    assert.ok(count > 1000);
+    // Adding removes the old checks; put them back, so that this test shows that even remaining ones are not used
+    assert.equal(await Log.countDocuments({ userId: old.userId }), 0);
+    assert.ok((await Log.countDocuments({ userId: other.userId })) > 5000);
+    await Log.collection.insertMany(logsOf(old, 5, change));
+
+    await makeJob().runOnce(); // just added: nothing to judge, old summaries not used
+    assert.notEqual((await resultOf(again))?.status, "active");
+
+    for (const [days, status, events] of [[1, "learning", []], [4, "active", ["slowdown"]]]) {
+      await Site.updateOne({ _id: again._id }, { $set: { addedAt: new Date(END - days * DAY - 30_000) } }); // as if added earlier
+      await SiteAnomaly.deleteOne({ _id: again._id });
+      await makeJob().runOnce();
+      const doc = await resultOf(again);
+      assert.deepEqual([doc.status, doc.historyDays, doc.events.map(e => e.kind)], [status, days, events]);
+      await makeJob().runOnce(); // a restarted process
+      assert.deepEqual(await resultOf(again), doc);
+    }
+    await makeJob().runOnce();
+    assert.deepEqual(await resultOf(other), otherBefore);
   });
 
   test("old logs without a source and /collect records never cause a detection", async () => {
@@ -211,7 +270,7 @@ describe("anomaly detection in shadow mode (MongoDB)", { skip: target ? false : 
     assert.ok(!names.includes("notifications"), "nothing was queued for sending");
 
     const range = { userId, website: site.website, start: { $gte: new Date(NOW - DAY), $lt: now } };
-    for (const query of [SiteRollup.find(range), SiteRollup.findOne({ userId, website: site.website, unverified: 0 }).sort({ start: 1 })]) {
+    for (const query of [SiteRollup.find(range), SiteRollup.findOne({ userId, website: site.website, start: { $gte: new Date(NOW - 40 * DAY) }, unverified: 0 }).sort({ start: 1 })]) {
       const plan = JSON.stringify((await query.explain("queryPlanner")).queryPlanner.winningPlan);
       assert.match(plan, /IXSCAN/);
       assert.doesNotMatch(plan, /"SORT"|COLLSCAN/);

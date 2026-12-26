@@ -14,7 +14,7 @@ export function abortReason(reason) {
 
 export function createScheduler({
   loadSites, // async () => [{ _id, website, userId }]
-  runCheck, // async (site, signal) => any; site = { key, id, website, userId }
+  runCheck, // async (site, signal) => any; site = { key, id, website, userId, addedAt }
   isOwner = () => true,
   isDbReady = () => true,
   onSiteRemoved = () => {},
@@ -57,7 +57,7 @@ export function createScheduler({
         if (!doc || typeof doc.website !== "string" || !doc.website || !doc.userId) continue;
         const key = keyOf(doc);
         seen.add(key);
-        const site = { key, id: doc._id, website: doc.website, userId: doc.userId };
+        const site = { key, id: doc._id, website: doc.website, userId: doc.userId, addedAt: doc.addedAt };
         const existing = sites.get(key);
         if (existing) {
           existing.site = site;

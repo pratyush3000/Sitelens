@@ -6,13 +6,15 @@
 //   reads only the newest few per site.
 // - Position, counters and events of a site are saved in one conditional update: it succeeds only when no other process
 //   has moved the site forward meanwhile. Repeating work after a crash therefore gives the same result once.
-import { BUCKET_MS } from "../utils/rollup.js";
+// - Every site is judged only by its own summaries since it was added. Other sites matter for one thing: the mark
+//   possible_shared_cause (see sharedAt), which never removes or changes a result.
+import { BUCKET_MS, registeredFrom } from "../utils/rollup.js";
 import { KINDS, LOOKBACK, WINDOW, DAY, SummaryWindow, applyVerdict, newState, toIndex, toMs } from "../utils/anomalyRules.js";
 
 const QUERY_LIMIT_MS = 15 * 1000;
 const RELOAD = 2; // summaries read again: the newest one may have been completed by a late check
 const SHARED_MIN_HOSTS = 3;
-const MAX_EVENTS = 200; // per site; keeps the document small
+const MAX_EVENTS = 200; // per site; keeps the document small. Open events count, but are never removed.
 const ROW_FIELDS = "start checks ok clientErrors serverErrors timeouts connectionErrors p50 unverified -_id";
 
 export function createMongoAnomalyStore({ Site, SiteRollup, SiteAnomaly }) {
@@ -20,8 +22,8 @@ export function createMongoAnomalyStore({ Site, SiteRollup, SiteAnomaly }) {
   return {
     prepare: () => SiteAnomaly.createIndexes(),
     loadStates: ids => SiteAnomaly.find({ _id: { $in: ids } }).maxTimeMS(QUERY_LIMIT_MS).lean(),
-    async firstVerified(site) {
-      const row = await SiteRollup.findOne({ ...of(site), unverified: 0 }).sort({ start: 1 }).select("start").maxTimeMS(QUERY_LIMIT_MS).lean();
+    async firstVerified(site, from) {
+      const row = await SiteRollup.findOne({ ...of(site), start: { $gte: new Date(from) }, unverified: 0 }).sort({ start: 1 }).select("start").maxTimeMS(QUERY_LIMIT_MS).lean();
       return row ? row.start.getTime() : null;
     },
     readRows: (site, from, to) =>
@@ -69,7 +71,7 @@ export function createAnomalyDetector({ store, checkIntervalMs = 20000, retentio
       try {
         // A new site starts at its first verified summary; at least one is evaluated, so that its status is stored
         if (doc) position = toIndex(doc.evaluatedTo.getTime());
-        else position = Math.min(toIndex((await store.firstVerified(site)) ?? end.get(site)), toIndex(end.get(site)) - 1);
+        else position = Math.min(toIndex((await store.firstVerified(site, registeredFrom(site))) ?? end.get(site)), toIndex(end.get(site)) - 1);
       } catch (err) {
         log.warn?.(`⚠️ Anomaly check for ${site.website} failed: ${err.message} (retried in the next run)`);
         continue;
@@ -96,7 +98,7 @@ export function createAnomalyDetector({ store, checkIntervalMs = 20000, retentio
     if (!covered) m.from = needed;
     m.to = 0; // not valid until everything was read
     m.window.clear(covered ? from : to - WINDOW, to);
-    for await (const row of store.readRows(site, toMs(from), toMs(to))) m.window.put(row);
+    for await (const row of store.readRows(site, Math.max(toMs(from), registeredFrom(site)), toMs(to))) m.window.put(row);
     m.to = to;
   }
 
@@ -117,8 +119,11 @@ export function createAnomalyDetector({ store, checkIntervalMs = 20000, retentio
   async function save(site, m) {
     const now = wallNow().getTime();
     const keep = m.events.filter(e => !e.end || e.start.getTime() > now - retentionMs);
-    m.dropped += Math.max(0, keep.length - MAX_EVENTS);
-    m.events = keep.slice(-MAX_EVENTS);
+    // Too many: remove those that ended first. By end, not by start: a long event that has just ended is recent news.
+    const closed = keep.filter(e => e.end).sort((a, b) => a.end - b.end);
+    const removed = new Set(closed.slice(0, Math.max(0, keep.length - MAX_EVENTS)));
+    m.dropped += removed.size;
+    m.events = keep.filter(e => !removed.has(e));
     const normal = m.window.normal(m.position - 1);
     const evaluatedTo = new Date(toMs(m.position));
     const ok = await store.save(site, m.saved, {

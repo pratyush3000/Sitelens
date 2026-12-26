@@ -23,6 +23,8 @@ export function notificationKey(type, userId, website, episodeStart) {
   return `${type}|${String(userId)}|${website}|${new Date(episodeStart).toISOString()}`;
 }
 
+const EPOCH = new Date(0).toISOString();
+
 // Error text stored in the outbox / logs: no email addresses, bounded length
 export function safeErrorText(err) {
   return String(err?.message || err || "unknown error")
@@ -76,6 +78,11 @@ export function createMongoNotificationStore(Notification) {
     get(key) {
       return Notification.findOne({ key }).lean();
     },
+    // Newest alert of one type for one website. Keys end with the outage start, so the unique key index gives the order.
+    latest(type, userId, website) {
+      const prefix = notificationKey(type, userId, website, 0).slice(0, -EPOCH.length);
+      return Notification.findOne({ key: { $gte: prefix, $lt: `${prefix}~` }, website }).sort({ key: -1 }).lean();
+    },
     async counts() {
       const rows = await Notification.aggregate([
         { $group: { _id: "$status", n: { $sum: 1 }, oldest: { $min: "$detectedAt" } } }
@@ -122,6 +129,10 @@ export function createMemoryNotificationStore() {
     async get(key) {
       const row = rows.find(r => r.key === key);
       return row ? { ...row } : null;
+    },
+    async latest(type, userId, website) {
+      const found = rows.filter(r => r.type === type && String(r.userId) === String(userId) && r.website === website);
+      return found.sort((a, b) => t(b.episodeStart) - t(a.episodeStart))[0] ?? null;
     },
     async counts() {
       const counts = emptyCounts();
@@ -270,6 +281,14 @@ export function createNotificationQueue({
       });
   }
 
+  // Start of the outage that was reported as DOWN and not yet as RECOVERED, or null. since: ignore older outages.
+  async function openOutage({ userId, website, since = null }) {
+    const down = await store.latest("down", userId, website);
+    if (!down || (since && new Date(down.episodeStart) < new Date(since))) return null;
+    const recovered = await store.get(notificationKey("recovered", userId, website, down.episodeStart));
+    return recovered ? null : down.episodeStart;
+  }
+
   // Run the sender soon (new alert queued)
   function kick() {
     if (!running) return;
@@ -283,6 +302,7 @@ export function createNotificationQueue({
 
   return {
     enqueue,
+    openOutage,
     drain,
     kick,
     refreshCounts,

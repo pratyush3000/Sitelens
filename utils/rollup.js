@@ -4,6 +4,10 @@ import { isClientError, isSuccessful } from "./metrics.js";
 export const BUCKET_MS = 5 * 60 * 1000;
 export const bucketStart = ms => Math.floor(ms / BUCKET_MS) * BUCKET_MS;
 
+// Start (ms) of the first full five minutes after a website was added. Nothing older may be used for it: a website that
+// was deleted and added again must learn from zero, even if a failed deletion left old checks or summaries behind.
+export const registeredFrom = site => (site.addedAt ? Math.ceil(new Date(site.addedAt).getTime() / BUCKET_MS) * BUCKET_MS : 0);
+
 const isNum = v => typeof v === "number" && Number.isFinite(v);
 
 // Linear interpolation between the two nearest values (same as the usual spreadsheet PERCENTILE)

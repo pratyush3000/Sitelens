@@ -161,6 +161,52 @@ describe("monitoring runtime", () => {
   });
 });
 
+describe("a website that was down, was deleted (failed half-way) and added again", () => {
+  // Down and reported; then the website is removed, but its checks stay; then it is added again and answers normally
+  async function scenario({ waitMs, change = () => {} }) {
+    const w = world();
+    const service = createMonitoringService({ Log: w.models.Log, Site: w.models.Site });
+    w.net.status[A] = 503;
+    const rt = w.make("A");
+    rt.start();
+    await w.clock.advance(65_000); // between two checks, so that no check notices the missing website before it is back
+    assert.deepEqual(subjects(w).map(s => /DOWN/i.test(s)), [true]);
+    const { deleteMany } = w.models.Log;
+    w.models.Log.deleteMany = async () => { throw new Error("connection lost"); };
+    await assert.rejects(service.removeSite(A, "u1"));
+    w.models.Log.deleteMany = deleteMany;
+    for (const l of w.models.Log.store) l.timestamp = new Date(l.timestamp.getTime() - 3600_000); // checks of an hour ago
+    await w.clock.advance(waitMs);
+    change(w.models.Log.store);
+    w.net.status[A] = 200;
+    await service.addSite(A, "u1");
+    w.models.Site.store.find(s => s.website === A).addedAt = new Date(); // default of the real model
+    rt.refreshSoon();
+    await w.clock.advance(60_000);
+    return { w, rt };
+  }
+
+  for (const [name, options] of Object.entries({
+    "added again at once (the old state is still in memory)": { waitMs: 0 },
+    "added again later": { waitMs: 60_000 },
+    "old records without a source remain": { waitMs: 60_000, change: logs => logs.forEach(l => delete l.source) },
+    "records sent through /collect remain": { waitMs: 60_000, change: logs => logs.forEach(l => (l.source = "collect")) }
+  })) {
+    test(`no RECOVERED alert for the old outage: ${name}`, async () => {
+      const { w, rt } = await scenario(options);
+      assert.ok(w.models.Log.store.filter(l => l.website === A && l.success).length >= 2, "it is being checked");
+      assert.equal(w.sentMail.length, 1, "only the DOWN alert from before");
+      // A real outage of the new website is still reported, and so is its end
+      w.net.status[A] = 503;
+      await w.clock.advance(60_000);
+      w.net.status[A] = 200;
+      await w.clock.advance(60_000);
+      assert.deepEqual(subjects(w).map(s => (/RECOVERED/i.test(s) ? "recovered" : /DOWN/i.test(s) ? "down" : s)), ["down", "down", "recovered"]);
+      await stopAll(w, rt);
+    });
+  }
+});
+
 describe("monitoringService.addSite", () => {
   test("normalizes, de-duplicates per user, and rejects bad input", async () => {
     const Site = createFakeModel();

@@ -68,8 +68,14 @@ export function createMonitoringService({ Log, Site, SiteRollup = null, SiteAnom
       const url = normalizeUrl(rawUrl);
       if (!url) return { success: false, message: "Invalid URL format" };
 
+      const startedAt = new Date(); // before the lookup, see below
       const exists = await Site.findOne({ website: url, userId }).lean();
       if (!exists) {
+        // A removal that failed half-way deletes the site but leaves its checks. They would become the history of the new
+        // site, so they go first; if that fails, this throws and no site is created. Only our own checks of exactly this
+        // URL: records sent through /collect stay, and so do old ones without a source (they may be from /collect too).
+        // Only older than this request: a simultaneous one may just have created the site and stored its first check.
+        await Log.deleteMany({ userId, website: url, source: "monitor", timestamp: { $lt: startedAt } });
         try {
           await Site.create({ website: url, userId });
         } catch (err) {

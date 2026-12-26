@@ -119,7 +119,7 @@ describe("five-minute summaries (MongoDB)", { skip: target ? false : "set TEST_M
     }
     return data;
   }
-  const newSite = (website, userId = id()) => ({ _id: id(), website, userId });
+  const newSite = (website, userId = id()) => ({ _id: id(), website, userId, addedAt: new Date(NOW - 40 * DAY) });
   const stored = async site =>
     (await SiteRollup.find({ website: site.website, userId: site.userId }).sort({ start: 1 }).lean())
       .map(({ _id, userId, website, expiresAt, start, ...rest }) => ({ start: start.getTime(), ...rest }));

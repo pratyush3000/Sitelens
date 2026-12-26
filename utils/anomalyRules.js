@@ -10,9 +10,12 @@
 //   client_errors   the same for 4xx
 //
 // Normal = the last 7 days without the latest hour. Before MIN_HISTORY_DAYS of verified data a site is "learning".
+//
+// A problem seen on most monitored hosts at once is stored like any other, but marked as possible_shared_cause.
 import { BUCKET_MS } from "./rollup.js";
 
-export const RULES_VERSION = 1;
+export const RULES_VERSION = 2;
+export const POSSIBLE_SHARED_CAUSE = "possible_shared_cause";
 export const KINDS = ["slowdown", "server_errors", "client_errors"];
 export const DAY = 288; // summaries per day
 export const HOUR = 12;
@@ -192,7 +195,7 @@ export class SummaryWindow {
   }
 }
 
-export const newState = () => Object.fromEntries(KINDS.map(kind => [kind, { bad: 0, good: 0, missed: 0, last: 0, muted: false, judged: 0, suppressed: 0 }]));
+export const newState = () => Object.fromEntries(KINDS.map(kind => [kind, { bad: 0, good: 0, missed: 0, last: 0, judged: 0, shared: 0 }]));
 
 const round = (kind, v) => (kind === "slowdown" ? Math.round(v) : Math.round(v * 10000) / 10000);
 
@@ -219,19 +222,19 @@ export function applyVerdict({ kind, t, verdict, state, events, shared, historyD
 
   if (open) {
     open.peak = Math.max(open.peak, round(kind, verdict.observed));
-    if (others?.shared) open.shared = true;
+    if (others?.shared) {
+      open.cause = POSSIBLE_SHARED_CAUSE;
+      open.sharedFor = (open.sharedFor ?? 0) + 1; // missing on events of rules version 1
+    }
     s.good = verdict.fine ? s.good + 1 : 0;
     if (s.good < END_AFTER[kind]) return null;
     // Fine again compared with today's normal; was it also fine compared with the normal of the start?
     return close(t + 1 - (kind === "slowdown" ? s.good : 0), verdict.observed > open.limit ? "new_normal" : "recovered");
   }
 
-  if (others?.shared) {
-    // Most hosts at once: our side. Stay quiet until this site was fine again, because sites recover one by one.
-    s.muted = true;
-    s.suppressed++;
-  } else if (verdict.fine) s.muted = false;
-  s.bad = verdict.bad && !s.muted ? s.bad + 1 : 0;
+  s.bad = verdict.bad ? s.bad + 1 : 0;
+  if (s.bad <= 1 || !s.shared) s.shared = 0; // a new row of bad summaries (or a state saved by rules version 1)
+  if (others?.shared) s.shared++; // most hosts at once: remembered as a mark on the event, never a reason to drop it
   if (s.bad < START_AFTER[kind]) return null;
 
   const previousEnd = events.reduce((max, e) => (e.kind === kind ? Math.max(max, e.end.getTime()) : max), 0);
@@ -247,9 +250,10 @@ export function applyVerdict({ kind, t, verdict, state, events, shared, historyD
     ...(kind === "slowdown" ? {} : { failures: verdict.failures, checks: verdict.checks }),
     ...(kind === "server_errors" ? { timeouts: verdict.timeouts } : {}),
     early: historyDays < FULL_HISTORY_DAYS,
+    cause: s.shared > 0 ? POSSIBLE_SHARED_CAUSE : null,
+    sharedFor: s.shared,
     affected: others.affected,
     compared: others.compared,
-    shared: false,
     rules: RULES_VERSION
   });
   s.bad = s.good = 0;

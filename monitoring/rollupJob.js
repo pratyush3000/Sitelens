@@ -9,8 +9,9 @@
 //   logs. Summaries are written oldest first, so after a crash the newest stored one shows where to continue.
 // - Records sent by users through /collect are never used (Log.source). Checks stored before logs had a source are
 //   used but counted in `unverified`, so later stages can decide how far to trust them.
+// - Checks from before the website was added (Site.addedAt) are never used.
 import { realClock } from "./lease.js";
-import { BUCKET_MS, bucketStart, summarizeInBuckets } from "../utils/rollup.js";
+import { BUCKET_MS, bucketStart, registeredFrom, summarizeInBuckets } from "../utils/rollup.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOG_FIELDS = "timestamp messagetype success statusCode errorType responseTime source";
@@ -21,7 +22,7 @@ export function createMongoRollupStore({ Log, Site, SiteRollup }) {
   const trusted = (site, from, to) => ({ ...of(site), timestamp: { $gte: new Date(from), $lt: new Date(to) }, source: { $ne: "collect" } });
   return {
     prepare: () => SiteRollup.createIndexes(), // the unique index must exist before the first write
-    listSites: () => Site.find({}, { website: 1, userId: 1 }).maxTimeMS(QUERY_LIMIT_MS).lean(),
+    listSites: () => Site.find({}, { website: 1, userId: 1, addedAt: 1 }).maxTimeMS(QUERY_LIMIT_MS).lean(),
     async lastStart(site) {
       const row = await SiteRollup.findOne(of(site)).sort({ start: -1 }).select("start").maxTimeMS(QUERY_LIMIT_MS).lean();
       return row ? row.start.getTime() : null;
@@ -75,7 +76,7 @@ export function createRollupJob({
     const now = wallNow().getTime();
     const end = bucketStart(now - settleMs);
     // Logs are deleted after the retention time: only use buckets whose logs are all still there
-    const oldest = bucketStart(now - retentionMs) + 2 * BUCKET_MS;
+    const oldest = Math.max(bucketStart(now - retentionMs) + 2 * BUCKET_MS, registeredFrom(site));
     const known = next.has(id);
     const last = known ? next.get(id) - BUCKET_MS : await store.lastStart(site);
     // Rebuild the last finished bucket too, in case one of its checks was stored late

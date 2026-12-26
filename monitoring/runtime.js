@@ -91,6 +91,7 @@ export function createMonitoringRuntime({
     Site,
     isOwner,
     enqueueAlert: event => notifications.enqueue(event),
+    openOutage: site => notifications.openOutage(site),
     clock,
     checkTimeoutMs: config.checkTimeoutMs,
     sslRefreshMs: config.sslRefreshMs,
@@ -102,7 +103,7 @@ export function createMonitoringRuntime({
   });
 
   scheduler = createScheduler({
-    loadSites: () => Site.find({}, { website: 1, userId: 1 }).lean(),
+    loadSites: () => Site.find({}, { website: 1, userId: 1, addedAt: 1 }).lean(),
     runCheck: (site, signal) => checker.check(site, signal),
     onSiteRemoved: key => checker.forget(key),
     isOwner,

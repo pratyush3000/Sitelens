@@ -154,6 +154,7 @@ export function createChecker({
   Site,
   isOwner = () => true,
   enqueueAlert = async () => ({ queued: true }), // adds a DOWN / RECOVERED alert to the outbox (never sends email)
+  openOutage = async () => null, // start of the outage whose DOWN is in the outbox without a RECOVERED, or null
   http = axios.request,
   resolveDns = resolveDnsTimed,
   sslLookup = defaultSslLookup,
@@ -163,7 +164,7 @@ export function createChecker({
   downConfirmations = 2,
   log = console
 }) {
-  const alertStates = new Map(); // site key -> { confirmed, consecutiveDown, downSince }
+  const alertStates = new Map(); // site key -> { confirmed, consecutiveDown, downSince, siteId }
   const sslCache = new Map(); // hostname -> { days, checkedAt, pending }
 
   function sslDaysFor(website) {
@@ -195,6 +196,7 @@ export function createChecker({
   async function check(site, signal = new AbortController().signal) {
     if (signal.aborted) return { skipped: "aborted" };
     const { website, userId, key } = site;
+    const siteId = String(site.id);
 
     // One deadline for the whole check
     const deadline = new AbortController();
@@ -261,9 +263,10 @@ export function createChecker({
     }
 
     // Restore confirmation state after a restart from the latest stored logs (before saving this one)
-    if (!alertStates.has(key)) {
-      const restored = await restoreFromLogs(website, userId);
-      if (!alertStates.has(key)) alertStates.set(key, restored);
+    // Also when the state belongs to an earlier website with the same URL, which was deleted and added again
+    if (alertStates.get(key)?.siteId !== siteId) {
+      const restored = await restoreFromLogs(site);
+      if (alertStates.get(key)?.siteId !== siteId) alertStates.set(key, { ...restored, siteId });
     }
 
     // Guards: dropped, removed, or no longer the lease holder -> do not write anything
@@ -311,7 +314,7 @@ export function createChecker({
       return { saved: false, logData };
     }
 
-    if (queued !== false) alertStates.set(key, state);
+    if (queued !== false) alertStates.set(key, { ...state, siteId });
 
     if (result.errorType && result.errorType !== "blocked") {
       log.warn?.(`[${result.errorType.toUpperCase()}] ${website}: ${logData.error || statusCode}`);
@@ -320,24 +323,47 @@ export function createChecker({
     return { saved: true, logData, transition: queued === false ? null : transition, ...(queued === false && { alertQueueFailed: transition }) };
   }
 
-  // Alert state from the stored logs. When the newest logs are all one long outage, the outage may have started before
-  // them: look up its real first failed check so the RECOVERED alert matches the DOWN alert of the same outage.
-  async function restoreFromLogs(website, userId) {
-    const recent = await Log.find({ website, userId }).sort({ timestamp: -1 }).limit(RESTORE_LOGS).lean();
+  // Alert state from our own stored checks (source "monitor"). When the newest ones are all one long outage, it may have
+  // started before them: look up its real first failed check so the RECOVERED alert matches the DOWN alert of the outage.
+  // Not used:
+  // - records from before the website was added: an old outage is not an outage of this website;
+  // - records sent by a customer through /collect;
+  // - records without a source (stored before logs had one): nothing in them proves who wrote them. For that time the
+  //   alert outbox is the evidence, because only SiteLens writes to it.
+  async function restoreFromLogs({ website, userId, addedAt }) {
+    const since = addedAt ? { $gte: addedAt } : {};
+    const own = { website, userId, source: "monitor" };
+    const recent = await Log.find({ ...own, ...(addedAt && { timestamp: since }) }).sort({ timestamp: -1 }).limit(RESTORE_LOGS).lean();
     const state = restoreAlertState(recent, { confirmations: downConfirmations });
-    if (state.confirmed !== "down" || recent.length < RESTORE_LOGS) return state;
+    // Any answer among them: the current outage started after it, and the replay already found that start. Looking further
+    // back would find an earlier outage, whose RECOVERED was already sent, and the new one would be dropped as a duplicate.
+    if (recent.some(l => alertStateFromLog(l) === "up")) return state;
     const oldest = recent[recent.length - 1];
-    if (alertStateFromLog(oldest) === "up") return state; // the outage started inside the replayed logs
+    const complete = recent.length < RESTORE_LOGS; // there are no older checks of our own
+    let lastUp = null;
     try {
-      const lastUp = await Log.findOne({ website, userId, timestamp: { $lt: oldest.timestamp }, $or: AVAILABLE_FILTER })
-        .sort({ timestamp: -1 })
-        .select("timestamp")
-        .lean();
+      if (!complete) {
+        lastUp = await Log.findOne({ ...own, timestamp: { ...since, $lt: oldest.timestamp }, $or: AVAILABLE_FILTER })
+          .sort({ timestamp: -1 })
+          .select("timestamp")
+          .lean();
+      }
+    } catch (err) {
+      log.warn?.(`⚠️ Could not look up the start of the outage for ${website}: ${err.message}`);
+      return state;
+    }
+    if (!lastUp) {
+      // The site never answered one of our own checks, so an outage may have started before the first of them. If this
+      // cannot be read, the check fails and the next one tries again: guessing could repeat or lose an alert.
+      const start = await openOutage({ website, userId, since: addedAt });
+      if (start) return { confirmed: "down", consecutiveDown: Math.max(state.consecutiveDown, downConfirmations), downSince: new Date(start) };
+    }
+    if (complete) return state;
+    try {
       const firstDown = await Log.findOne({
-        website,
-        userId,
+        ...own,
         messagetype: "down",
-        timestamp: { ...(lastUp ? { $gt: lastUp.timestamp } : {}), $lte: oldest.timestamp }
+        timestamp: { ...(lastUp ? { $gt: lastUp.timestamp } : since), $lte: oldest.timestamp }
       })
         .sort({ timestamp: 1 })
         .select("timestamp")

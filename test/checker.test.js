@@ -256,7 +256,7 @@ describe("checker: alert confirmation", () => {
   test("after a restart, one stored down log + one new down check confirms DOWN", async () => {
     const { run, alerts } = setup({
       statuses: [500],
-      logs: [{ messagetype: "up", statusCode: 200, timestamp: new Date(1000) }, { messagetype: "down", statusCode: 500, timestamp: new Date(2000) }]
+      logs: [{ source: "monitor", messagetype: "up", statusCode: 200, timestamp: new Date(1000) }, { source: "monitor", messagetype: "down", statusCode: 500, timestamp: new Date(2000) }]
     });
     await run();
     assert.deepEqual(alerts, ["down"]);
@@ -265,7 +265,7 @@ describe("checker: alert confirmation", () => {
   test("after a restart during a confirmed outage, no repeated DOWN; recovery is still sent", async () => {
     const { run, alerts } = setup({
       statuses: [500, 200],
-      logs: [{ messagetype: "down", statusCode: 500, timestamp: new Date(1000) }, { messagetype: "down", statusCode: 500, timestamp: new Date(2000) }]
+      logs: [{ source: "monitor", messagetype: "down", statusCode: 500, timestamp: new Date(1000) }, { source: "monitor", messagetype: "down", statusCode: 500, timestamp: new Date(2000) }]
     });
     await run();
     assert.deepEqual(alerts, []);
@@ -291,8 +291,8 @@ describe("checker: alert confirmation", () => {
   });
 
   test("after a restart in a long outage (more than 10 stored failures), RECOVERED still matches the original outage start", async () => {
-    const logs = [{ messagetype: "up", statusCode: 200, timestamp: new Date(1000) }];
-    for (let i = 0; i < 30; i++) logs.push({ messagetype: "down", statusCode: 503, timestamp: new Date(2000 + i * 20_000) });
+    const logs = [{ source: "monitor", messagetype: "up", statusCode: 200, timestamp: new Date(1000) }];
+    for (let i = 0; i < 30; i++) logs.push({ source: "monitor", messagetype: "down", statusCode: 503, timestamp: new Date(2000 + i * 20_000) });
     const { run, store } = setup({ statuses: [503, 200], logs });
     await run(); // restored as confirmed down: no new DOWN
     assert.equal(store.rows.length, 0);
